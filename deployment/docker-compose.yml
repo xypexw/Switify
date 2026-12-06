@@ -92,13 +92,10 @@ services:
     depends_on:
       peacock-app:
         condition: service_started
-      redis:
-        condition: service_started
     environment:
-      - XTR_BASE_URL=http://peacock-app:8080
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - BACKEND_URL=http://peacock-app:8080
+      - PUBLIC_STORAGE_BASE_URL=${MINIO_PUBLIC_BASE_URL:-}
+      - BFF_GATEWAY_SECRET=${BFF_GATEWAY_SECRET:-peacock-internal-gw-secret}
 
   # Redis & Exporter
   redis:
@@ -184,9 +181,9 @@ services:
     restart: always
     ports:
       - "9080:9080"
-      - "9180:9180"
     environment:
       - REDIS_PASSWORD=${REDIS_PASSWORD}
+      - BFF_GATEWAY_SECRET=${BFF_GATEWAY_SECRET:-peacock-internal-gw-secret}
     networks:
       - peacock_network
     volumes:
