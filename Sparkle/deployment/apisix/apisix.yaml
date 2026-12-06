@@ -7,6 +7,7 @@ routes:
       - "/actuator/*"
       - "/swagger-ui/*"
       - "/v3/api-docs/*"
+      - "/test-json"
     priority: 100
     upstream_id: "spring-boot-upstream"
     plugins:
@@ -18,7 +19,7 @@ routes:
                 return 403, {error = "Forbidden"}
             end
 
-  # ROUTE 1: PUBLIC AUTH ENDPOINTS (Straight to Spring Boot, IP Rate Limited)
+  # ROUTE 1: PUBLIC AUTH ENDPOINTS (Straight to Spring Boot, CORS + Header Strip + IP Rate Limited)
   - id: "public-auth-route"
     name: "Public-Auth-Endpoints"
     uris:
@@ -27,6 +28,26 @@ routes:
     priority: 10
     upstream_id: "spring-boot-upstream"
     plugins:
+      cors:
+        allow_origins: "**"
+        allow_methods: "POST,OPTIONS"
+        allow_headers: "Content-Type,Accept,X-Trace-Id"
+        expose_headers: "X-Trace-Id"
+        max_age: 3600
+      serverless-pre-function:
+        phase: "rewrite"
+        functions:
+          - |
+            return function(conf, ctx)
+                if ngx.req.get_method() == "OPTIONS" then return end
+                local core = require("apisix.core")
+                core.request.set_header(ctx, "X-User-Id", nil)
+                core.request.set_header(ctx, "Custom-User-Id", nil)
+                core.request.set_header(ctx, "X-Membership-Id", nil)
+                core.request.set_header(ctx, "X-User-Role", nil)
+                core.request.set_header(ctx, "X-Team-Id", nil)
+                core.request.set_header(ctx, "X-Gateway-Secret", nil)
+            end
       limit-count:
         count: 20
         time_window: 60
@@ -45,8 +66,9 @@ routes:
     name: "WebSocket-Endpoints"
     uris:
       - "/ws"
-      - "/ws-sockjs"
       - "/ws/*"
+      - "/ws-sockjs"
+      - "/ws-sockjs/*"
     priority: 8
     enable_websocket: true
     upstream_id: "spring-boot-ws-upstream"
@@ -121,20 +143,36 @@ routes:
         redis_password: "$ENV://REDIS_PASSWORD"
         redis_timeout: 1000
 
-  # ROUTE 3: BFF PROTECTED TRAFFIC (/bff/* -> Auth + Rate Limit -> Xcelerator)
+  # ROUTE 3: BFF PROTECTED TRAFFIC (/bff/* -> CORS + Header Strip + Redis JWT Auth + Rate Limit -> Xcelerator)
   - id: "bff-protected-route"
     name: "BFF-Protected-Endpoints"
     uri: "/bff/*"
     priority: 5
     upstream_id: "bff-upstream"
     plugins:
+      cors:
+        allow_origins: "**"
+        allow_methods: "GET,POST,PUT,DELETE,HEAD,OPTIONS"
+        allow_headers: "Authorization,Content-Type,Accept,Idempotency,X-Idempotency-Key,X-Trace-Id"
+        expose_headers: "X-Trace-Id,ETag"
+        max_age: 3600
       serverless-pre-function:
         phase: "rewrite"
         functions:
           - |
             return function(conf, ctx)
+                if ngx.req.get_method() == "OPTIONS" then return end
+
                 local core = require("apisix.core")
                 local redis = require("resty.redis")
+
+                -- Strip all untrusted internal headers from external callers
+                core.request.set_header(ctx, "X-User-Id", nil)
+                core.request.set_header(ctx, "Custom-User-Id", nil)
+                core.request.set_header(ctx, "X-Membership-Id", nil)
+                core.request.set_header(ctx, "X-User-Role", nil)
+                core.request.set_header(ctx, "X-Team-Id", nil)
+                core.request.set_header(ctx, "X-Gateway-Secret", nil)
 
                 local auth_header = core.request.header(ctx, "Authorization")
                 if not auth_header then return 401, {error = "Missing Auth Header"} end
@@ -154,16 +192,23 @@ routes:
                 if not redis_ip then return 500, {error = "Internal Gateway Error: Redis DNS"} end
 
                 local ok, conn_err = red:connect(redis_ip, 6379)
-                if not ok then return 500, {error = "Internal Gateway Error: Redis Conn"} end
+                if not ok then return 503, {error = "Service Unavailable: Redis Conn"} end
 
                 local redis_pass = os.getenv("REDIS_PASSWORD")
                 if redis_pass and redis_pass ~= "" then
                     local auth_ok, auth_err = red:auth(redis_pass)
-                    if not auth_ok then return 500, {error = "Internal Gateway Error: Redis Auth"} end
+                    if not auth_ok then
+                        red:close()
+                        return 500, {error = "Internal Gateway Error: Redis Auth"}
+                    end
                 end
 
                 local redis_key = "peacockxt:session:token:" .. token
                 local user_id, r_err = red:get(redis_key)
+                if r_err then
+                    red:close()
+                    return 503, {error = "Service Unavailable"}
+                end
                 red:set_keepalive(10000, 100)
 
                 if not user_id or user_id == ngx.null then
@@ -173,81 +218,15 @@ routes:
                 core.request.set_header(ctx, "Authorization", nil)
                 core.request.set_header(ctx, "X-User-Id", tostring(user_id))
                 core.request.set_header(ctx, "Custom-User-Id", tostring(user_id))
+
+                local gw_secret = os.getenv("BFF_GATEWAY_SECRET")
+                if gw_secret and gw_secret ~= "" then
+                    core.request.set_header(ctx, "X-Gateway-Secret", gw_secret)
+                end
             end
 
       limit-count:
         count: 300
-        time_window: 60
-        rejected_code: 429
-        rejected_msg: "Too Many Requests - Please slow down!"
-        key_type: "var"
-        key: "http_custom_user_id"
-        policy: "redis"
-        redis_host: "redis"
-        redis_port: 6379
-        redis_password: "$ENV://REDIS_PASSWORD"
-        redis_timeout: 1000
-
-  # ROUTE 4: DIRECT PROTECTED API (Strict Storage + WS Ticket Whitelist -> Spring Boot)
-  - id: "protected-app-route"
-    name: "Protected-Direct-API-Endpoints"
-    uris:
-      - "/api/v1/public-storage/*"
-      - "/api/v1/private-storage/*"
-      - "/api/v1/ws-ticket"
-    priority: 4
-    upstream_id: "spring-boot-upstream"
-    plugins:
-      serverless-pre-function:
-        phase: "rewrite"
-        functions:
-          - |
-            return function(conf, ctx)
-                local core = require("apisix.core")
-                local redis = require("resty.redis")
-
-                local auth_header = core.request.header(ctx, "Authorization")
-                if not auth_header then return 401, {error = "Missing Auth Header"} end
-
-                local _, _, token = string.find(auth_header, "Bearer%s+(.+)")
-                if not token then return 401, {error = "Invalid Bearer Format"} end
-
-                local jwt_regex = [[^eyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_=]+$]]
-                if not ngx.re.match(token, jwt_regex, "jo") then
-                    return 400, {error = "Malformed JWT Token"}
-                end
-
-                local red = redis:new()
-                red:set_timeouts(1000, 1000, 1000)
-
-                local redis_ip, err = core.resolver.parse_domain("redis")
-                if not redis_ip then return 500, {error = "Cannot resolve redis hostname"} end
-
-                local ok, err = red:connect(redis_ip, 6379)
-                if not ok then return 500, {error = "Redis Connection Error"} end
-
-                local redis_pass = os.getenv("REDIS_PASSWORD")
-                if redis_pass and redis_pass ~= "" then
-                    local auth_ok, auth_err = red:auth(redis_pass)
-                    if not auth_ok then return 500, {error = "Internal Gateway Error: Redis Auth"} end
-                end
-
-                local session_key = "peacockxt:session:token:" .. token
-                local user_id, err = red:get(session_key)
-                red:set_keepalive(10000, 100)
-
-                if not user_id or user_id == ngx.null then
-                    return 401, {error = "Session Expired"}
-                end
-
-                core.request.set_header(ctx, "Authorization", nil)
-                core.request.set_header(ctx, "X-User-Role", nil)
-                core.request.set_header(ctx, "X-User-Id", tostring(user_id))
-                core.request.set_header(ctx, "Custom-User-Id", tostring(user_id))
-            end
-
-      limit-count:
-        count: 60
         time_window: 60
         rejected_code: 429
         rejected_msg: "Too Many Requests - Please slow down!"

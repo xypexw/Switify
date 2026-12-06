@@ -15,3 +15,4 @@ nginx_config:
     error_log: "logs/error.log"
   envs:
     - REDIS_PASSWORD
+    - BFF_GATEWAY_SECRET
