@@ -32,10 +32,9 @@ public class DeleteMessageService {
     private final LocalEventDispatcher localEventDispatcher;
 
     @Transactional
-    public void deleteMessage(Long channelId, Long messageId) {
+    public void deleteMessage(Long channelId, Long messageId, Long userId, Long membershipId) {
         Message message = messageRepository.getMessagesByMessageId(messageId);
-
-        messagePolicy.validateCanDeleteMessage(channelId, message);
+        messagePolicy.validateCanDeleteMessage(channelId, message, userId, membershipId);
 
         message.setStatus(STATUS_DELETED);
         message.setUpdateAt(LocalDateTime.now());

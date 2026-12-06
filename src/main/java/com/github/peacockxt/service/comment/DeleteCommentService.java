@@ -9,6 +9,7 @@ import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.Comment;
 import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.policy.CommentPolicy;
 import com.github.peacockxt.repository.implementation.CommentRepository;
 import com.github.peacockxt.service.provider.MembershipProvider;
 import com.github.peacockxt.service.provider.PostProvider;
@@ -30,51 +31,25 @@ public class DeleteCommentService {
     private final PostProvider postProvider;
     private final MembershipProvider membershipProvider;
     private final TeamPermission teamPermission;
-
+    private final CommentPolicy commentPolicy;
     private final LocalEventDispatcher localEventDispatcher;
 
     private final String DELETED_CONTENT = "COMMENT HAS BEEN DELETED";
     private final String DELETED_STATUS = "DELETED";
-    private final String READER_ROLE = "READER";
     private final String EVENT_NAME = "DELETE_COMMENT";
 
     @Transactional
-    public void deleteComment(Long userId, Long membershipId, Long commentId) {
+    // [FIX BUG 4] Thêm tham số postId lấy từ @PathVariable ở CommentController.
+    public void deleteComment(Long userId, Long membershipId, Long postId, Long commentId) {
 
         Comment comment = commentRepository.getCommentByCommentId(commentId);
-        if (comment == null || DELETED_STATUS.equals(comment.getStatus())) {
-            throw new BusinessLogicException("Comment not found or already deleted");
-        }
-
-        Long postId = comment.getPostId();
         CachePost post = postProvider.getPost(postId);
-        if (post == null || DELETED_STATUS.equals(post.getStatus())) {
-            throw new BusinessLogicException("Post has been deleted");
-        }
-
         CacheMembership membership = membershipProvider.getMembership(membershipId);
-        if (membership == null) {
-            throw new BusinessLogicException("Membership not found");
-        }
+        boolean isAdmin = (membership != null) && teamPermission.isTeamAdmin(membershipId, userId);
 
-        if (!membership.getUserId().equals(userId)) {
-            throw new BusinessLogicException("User ID not match");
-        }
+        // [FIX BUG 4] Validate tập trung tại Policy (chặn postId không tồn tại hoặc sai post).
+        commentPolicy.validateDeleteComment(userId, membership, post, comment, isAdmin);
 
-        if (!membership.getTeamId().equals(post.getTeamId())) {
-            throw new BusinessLogicException("Team ID not match");
-        }
-
-        if (READER_ROLE.equals(membership.getRole())) {
-            throw new BusinessLogicException("User don't have permission");
-        }
-
-        boolean isCreator = comment.getCreateBy().equals(userId);
-        boolean isAdmin = teamPermission.isTeamAdmin(membershipId, userId);
-
-        if (!isCreator && !isAdmin) {
-            throw new BusinessLogicException("User must be Creator or Team Admin to delete this comment");
-        }
 
         comment.setContent(DELETED_CONTENT);
         comment.setStatus(DELETED_STATUS);

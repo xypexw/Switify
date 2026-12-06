@@ -14,6 +14,7 @@ import com.github.peacockxt.policy.CommentPolicy;
 import com.github.peacockxt.repository.implementation.CommentRepository;
 import com.github.peacockxt.repository.implementation.PostRepository;
 import com.github.peacockxt.service.SnowflakeIdGenerator;
+import com.github.peacockxt.service.provider.CommentProvider;
 import com.github.peacockxt.service.provider.MembershipProvider;
 import com.github.peacockxt.service.provider.PostProvider;
 import jakarta.transaction.Transactional;
@@ -34,7 +35,7 @@ public class CreateCommentService {
     private final SnowflakeIdGenerator snowflakeIdGenerator;
     private final CommentPolicy commentPolicy;
     private final MembershipProvider membershipProvider;
-
+    private final CommentProvider commentProvider;
     private final LocalEventDispatcher localEventDispatcher;
 
     private final String DEFAULT_STATUS = "DEFAULT";
@@ -45,7 +46,11 @@ public class CreateCommentService {
         CacheMembership membership = membershipProvider.getMembership(membershipId);
         CachePost post = postProvider.getPost(postId);
 
-        commentPolicy.validateCreateComment(userId, membership, post);
+        // [FIX BUG 2] Chỉ fetch replyTarget khi người dùng có gửi replyToId để tránh gọi Redis/DB thừa.
+        CacheComment replyTarget = (replyToId != null) ? commentProvider.getComment(replyToId) : null;
+
+        // [FIX BUG 2 & 5] Truyền thêm content, replyToId và replyTarget vào Policy để validate.
+        commentPolicy.validateCreateComment(userId, membership, post, content, replyToId, replyTarget);
 
         Comment comment = commentBuilder(userId, postId, content, replyToId);
         commentRepository.save(comment);

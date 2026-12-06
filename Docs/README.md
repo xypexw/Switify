@@ -15,7 +15,7 @@ When working on a task in PeacockXTR, read in this order to minimize context usa
 
 ### Scope Notes
 - **Object Storage & MinIO Webhook** is documented in [ADR-007](./adr/ADR-007-zero-trust-minio-upload-and-apisix-storage-proxy.md) and [modules/storage](./modules/storage/README.md).
-- **WebSocket Gateway & Subscription Lifecycle** is stubbed under [websocket/README.md](./websocket/README.md) (`Update Soon`) pending rewrite; however, the **Server-Pub -> RabbitMQ Backplane** contract published by every domain service is fully documented in [ADR-005](./adr/ADR-005-server-pub-websocket-and-rabbitmq-backplane.md) and in each module doc.
+- **WebSocket Gateway & Server-Pub Backplane** is fully documented in [websocket/README.md](./websocket/README.md) and [ADR-005](./adr/ADR-005-server-pub-websocket-and-rabbitmq-backplane.md).
 
 ---
 
@@ -24,6 +24,7 @@ When working on a task in PeacockXTR, read in this order to minimize context usa
 | Document | Focus |
 | :--- | :--- |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | Stack, package topology, modular-monolith layer rules, shared infrastructure, global invariants |
+| [asyncapi.yaml](./asyncapi.yaml) | AsyncAPI 3.0.0 contract for all Server-Pub WebSocket `SocketEvent<T>` payloads and `/topic/*` destinations |
 | [ADR-001: BFF Trust Model & Gateway Headers](./adr/ADR-001-bff-trust-and-gateway-headers.md) | Why Spring Security permits requests and trusts APISIX/BFF-injected headers (`X-User-Id`, `X-Membership-Id`, etc.) |
 | [ADR-002: 64-bit Snowflake ID & Lexicographical ZSET Pagination](./adr/ADR-002-snowflake-id-and-lex-zset-pagination.md) | Custom 64-bit Snowflake (`ReentrantLock`), 19-digit zero-padded ZSET members, `ZREVRANGEBYLEX`, MySQL cursor fallback |
 | [ADR-003: Cache Models Decoupling & Redis Resilience](./adr/ADR-003-cache-models-decoupling-and-redis-resilience.md) | 1:1 `Cache*` POJOs (no JPA entities in Redis), per-type `RedisTemplate`, `RedisOperationGuard` circuit breaker, `RedisBatch`, `RedisRetryManager` |
@@ -50,4 +51,4 @@ When working on a task in PeacockXTR, read in this order to minimize context usa
 | **Event** | `/api/v1/teams/{teamId}/events` | `event` | `EventRedisDao` | `TEAM` | [modules/event](./modules/event/README.md) |
 | **Custom Emoji** | `/api/v1/teams/{teamId}/emojis` | `custom_emoji` | `EmojiRedisDao` | `TEAM` | [modules/emoji](./modules/emoji/README.md) |
 | **Object Storage & Webhook** | `/api/v1/public-storage`, `/api/v1/private-storage`, `/api/minio/webhook` | MinIO (`Silo`) + `UPLOAD_TICKET` | `Public/PrivateStorageUploader` | Delegates to target domain | [modules/storage](./modules/storage/README.md) |
-| **WebSocket** | *(Update Soon)* | — | — | Server-Pub STOMP | [websocket](./websocket/README.md) |
+| **WebSocket** | `/ws`, `/ws-sockjs`, `/api/v1/ws-ticket` | `WS_TICKET` (30s Redis) | `WsTicketHandshakeInterceptor` + `WebSocketBindingInterceptor` | Server-Pub STOMP | [websocket](./websocket/README.md) |

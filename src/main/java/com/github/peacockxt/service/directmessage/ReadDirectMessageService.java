@@ -47,7 +47,7 @@ public class ReadDirectMessageService {
         }
         List<CacheDirectMessage> directMessages = getDirectMessages(indexes);
         Map<Long, CacheDirectMessage> replyMap = replyMessageMapBuilder(directMessages);
-        return directMessageResponseListBuilder(directMessages, replyMap);
+        return directMessageResponseListBuilder(sessionId, directMessages, replyMap);
     }
 
     private List<Long> getDirectMessageIndex(Long sessionId, Long cursorId) {
@@ -136,11 +136,13 @@ public class ReadDirectMessageService {
         return result;
     }
 
-    List<DirectMessageResponse> directMessageResponseListBuilder(List<CacheDirectMessage> directMessages,
+    List<DirectMessageResponse> directMessageResponseListBuilder(Long sessionId,
+                                                                 List<CacheDirectMessage> directMessages,
                                                                  Map<Long, CacheDirectMessage> replyMessages) {
         List<DirectMessageResponse> result = new ArrayList<>();
         for (CacheDirectMessage directMessage : directMessages) {
             if (directMessage == null) continue;
+
             DirectMessageResponse directMessageResponse = new DirectMessageResponse();
             directMessageResponse.setMessageId(directMessage.getMessageId().toString());
             if (directMessage.getSenderId() != null) {
@@ -148,12 +150,21 @@ public class ReadDirectMessageService {
             }
             directMessageResponse.setStatus(directMessage.getStatus());
             directMessageResponse.setContent(directMessage.getContent());
+
+            // [FIX BUG 1] Map createAt sang DTO (theo test jsonPath "$[0].createAt" thì setter là setCreateAt).
+            directMessageResponse.setCreateAt(directMessage.getCreateAt());
+
             if (directMessage.getReplyToId() != null && replyMessages.containsKey(directMessage.getReplyToId())) {
                 CacheDirectMessage replyMessage = replyMessages.get(directMessage.getReplyToId());
-                directMessageResponse.setReplyToId(directMessage.getReplyToId().toString());
-                directMessageResponse.setReplyContent(replyMessage.getContent());
-                if (replyMessage.getSenderId() != null) {
-                    directMessageResponse.setReplierId(replyMessage.getSenderId().toString());
+
+                // [FIX BUG 3 - Defense-in-depth] Chốt chặn tầng đọc:
+                // chỉ trả về reply nếu tin nhắn gốc thuộc ĐÚNG sessionId này.
+                if (sessionId.equals(replyMessage.getSessionId())) {
+                    directMessageResponse.setReplyToId(directMessage.getReplyToId().toString());
+                    directMessageResponse.setReplyContent(replyMessage.getContent());
+                    if (replyMessage.getSenderId() != null) {
+                        directMessageResponse.setReplierId(replyMessage.getSenderId().toString());
+                    }
                 }
             }
             result.add(directMessageResponse);

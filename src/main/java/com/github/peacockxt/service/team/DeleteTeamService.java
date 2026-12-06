@@ -6,7 +6,9 @@ import com.github.peacockxt.infrastructure.cache.EmojiRedisDao;
 import com.github.peacockxt.infrastructure.cache.EventRedisDao;
 import com.github.peacockxt.infrastructure.cache.PostRedisDao;
 import com.github.peacockxt.infrastructure.cache.TeamChannelRedisDao;
+import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
+import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.Team;
 import com.github.peacockxt.models.customexception.BusinessLogicException;
 import com.github.peacockxt.repository.implementation.TeamRepository;
@@ -33,29 +35,42 @@ public class DeleteTeamService {
     private final PostRedisDao postRedisDao;
     private final EventRedisDao eventRedisDao;
     private final EmojiRedisDao emojiRedisDao;
+    private final LocalEventDispatcher localEventDispatcher; // [FIX MISSING EVENT]
+
     private final String DELETED_TEAM = "DELETED";
     private final String event_name = "DELETE_TEAM";
 
     @Transactional
     public void deleteTeam(Long userId, Long teamId, String role) {
-        if (!userProvider.hasUser(userId)) {
+        if (userId == null || !userProvider.hasUser(userId)) {
             throw new BusinessLogicException("User is not exist");
         }
-
+        // Fast-fail nếu header role gửi lên không hợp lệ (giữ nguyên message "Invalid role").
         if (!"OWNER".equals(role) && !"ADMIN".equals(role)) {
             throw new BusinessLogicException("Invalid role");
         }
 
         Team team = teamRepository.getTeamByTeamId(teamId);
         if (team == null) throw new BusinessLogicException("Team is not exist");
-
+        if (DELETED_TEAM.equals(team.getStatus())) {
+            throw new BusinessLogicException("Team is already deleted");
+        }
+        // [FIX SPOOFED HEADER BYPASS] Không tin header X-User-Role một chiều:
+        // tra membership thật trong DB/cache để xác nhận user thuộc team và thực sự là OWNER/ADMIN.
+        CacheMembership membership = membershipProvider.getMembershipByUserAndTeam(userId, teamId);
+        if (membership == null) {
+            throw new BusinessLogicException("User does not belong to this team");
+        }
+        if (!"OWNER".equals(membership.getRole()) && !"ADMIN".equals(membership.getRole())) {
+            throw new BusinessLogicException("Invalid role");
+        }
         team.setStatus(DELETED_TEAM);
         team.setUpdateBy(userId);
         team.setUpdateAt(LocalDateTime.now());
 
         teamRepository.save(team);
         removeAllUserInTeam(teamId);
-
+        localEventDispatcher.dispatchToRabbitMQ(internalEventBuilder(team));
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override

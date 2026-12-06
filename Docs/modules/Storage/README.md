@@ -11,6 +11,7 @@
 | Controllers | `controller/PublicStorageController.java`, `controller/PrivateStorageController.java` | Issuing locked `PostPolicy` + upload ticket; serving public/presigned-GET download URLs |
 | Webhook Ctrl | `controller/MinioWebhookController.java` | Constant-time `Bearer` secret authentication on `POST /api/minio/webhook` |
 | Webhook Service | `service/storage/MinioWebhookService.java` | Atomic `GETDEL` ticket verification, domain service dispatch, junk/failed-upload cleanup |
+| DTOs | `dto/response/UploadPolicyResponse.java`, `dto/request/BatchDownloadRequest.java` | Standard S3 Presigned POST response (`{ uploadUrl, fields }`) & batch download request |
 | Uploaders | `infrastructure/storage/PublicStorageUploader.java`, `PrivateStorageUploader.java` | Local HMAC-SHA256 `PostPolicy` generation, presigned GET rewriting, internal `removeObject` |
 | Domain Cleanup | `service/storage/AvatarService.java`, `service/storage/EmojiService.java` | Evicts cache & deletes superseded `avatars/{userId}/*` or `emojis/{teamId}/*` files after commit |
 | Config | `configuration/MinioConfig.java`, `Sparkle/deployment/apisix/apisix.yaml`, `docker-compose.yml` | Pinning region `us-east-1`, APISIX bucket proxy (`pass_host: rewrite`), webhook token |
@@ -33,14 +34,14 @@
 
 | Method | Path | Headers | Request / Query | Response |
 | :--- | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/public-storage/upload-policy` | `X-User-Id` | `{ "type": "USER_AVATAR" \| "SERVER_EMOJI", "teamId"?, "emojiName"? }` | `200 OK` -> `Map<String, String>` (`PostPolicy` form fields + `uploadUrl`) |
+| `POST` | `/api/v1/public-storage/upload-policy` | `X-User-Id` | `{ "type": "USER_AVATAR" \| "SERVER_EMOJI", "teamId"?, "emojiName"? }` | `200 OK` -> `UploadPolicyResponse` (`{ "uploadUrl": "/peacock-bucket-public", "fields": { ...signed S3 PostPolicy fields } }`) |
 | `GET` | `/api/v1/public-storage/download-url` | `X-User-Id` | `?objectName=avatars/123/uuid.webp` | `200 OK` -> `{ "url": "/peacock-bucket-public/..." }` |
 
 ### 3.2 Private Storage (`/api/v1/private-storage`)
 
 | Method | Path | Headers | Request / Query | Response |
 | :--- | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/private-storage/upload-policy` | `X-User-Id`, `X-Membership-Id` *(for channel/comment)* | `{ "type": "MESSAGE_FILE" \| "DM_FILE" \| "COMMENT_FILE", "fileName", "contentType", "channelId"?, "sessionId"?, "postId"?, "replyToId"?, "caption"? }` | `200 OK` -> `Map<String, String>` (`PostPolicy` form fields + `uploadUrl`) |
+| `POST` | `/api/v1/private-storage/upload-policy` | `X-User-Id`, `X-Membership-Id` *(for channel/comment)* | `{ "type": "MESSAGE_FILE" \| "DM_FILE" \| "COMMENT_FILE", "fileName", "contentType", "channelId"?, "sessionId"?, "postId"?, "replyToId"?, "caption"? }` | `200 OK` -> `UploadPolicyResponse` (`{ "uploadUrl": "/peacock-bucket-private", "fields": { ...signed S3 PostPolicy fields } }`) |
 | `GET` | `/api/v1/private-storage/download-url` | `X-User-Id`, `X-Membership-Id` *(for channel/post)* | `?objectName=channels/10/uuid_reportX.pdf` | `200 OK` -> `{ "url": "/peacock-bucket-private/...?X-Amz-..." }` |
 | `POST` | `/api/v1/private-storage/batch-download-urls` | `X-User-Id`, `X-Membership-Id` | `BatchDownloadRequest(objectNames)` (max **100** unique keys) | `200 OK` -> `Map<objectName, presignedUrl>` |
 
@@ -66,8 +67,8 @@ sequenceDiagram
     A->>S: Inject X-User-Id (strip X-User-Role)
     S->>S: Check RBAC/Policy + issue UUID ticketId & scoped objectKey
     S->>R: SET peacockxt:upload:ticket:{ticketId} (TTL 15m/35m)
-    S-->>C: Return PostPolicy formData (key, Content-Type, x-amz-meta-type, x-amz-meta-ticket, policy, signature, uploadUrl)
-    C->>A: POST /peacock-bucket-{public|private} (multipart/form-data + file)
+    S-->>C: Return UploadPolicyResponse { uploadUrl, fields: { key, Content-Type, x-amz-meta-type, x-amz-meta-ticket, policy, x-amz-signature, ... } }
+    C->>A: POST {uploadUrl} (multipart/form-data: all fields verbatim + file)
     A->>M: Proxy (pass_host: rewrite -> minio:9000)
     Note over M: MinIO rejects any tampered key/ticket/type/MIME/size with 403
     M-->>C: 204 No Content

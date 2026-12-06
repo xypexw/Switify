@@ -13,6 +13,7 @@ import com.github.peacockxt.models.customexception.BusinessLogicException;
 import com.github.peacockxt.repository.implementation.DirectMessageRepository;
 import com.github.peacockxt.repository.implementation.PrivateSessionRepository;
 import com.github.peacockxt.service.SnowflakeIdGenerator;
+import com.github.peacockxt.service.provider.DirectMessageProvider;
 import com.github.peacockxt.service.provider.PrivateSessionProvider;
 import com.github.peacockxt.service.provider.UserProvider;
 import jakarta.transaction.Transactional;
@@ -31,23 +32,18 @@ public class CreateDirectMessageService {
     private final DirectMessageRepository directMessageRepository;
     private final PrivateSessionRepository privateSessionRepository;
     private final PrivateSessionProvider privateSessionProvider;
+    private final DirectMessageProvider directMessageProvider;
     private final SnowflakeIdGenerator snowflakeIdGenerator;
 
     private LocalEventDispatcher localEventDispatcher;
 
     private final String DEFAULT_STATUS = "DEFAULT";
+    private final String DELETED_STATUS = "DELETED";
     private final String event_name = "CREATE_PRIVATE_MESSAGE";
 
     @Transactional
     public void createDirectMessage(Long senderId, String content, Long replyToId, Long privateSessionId) {
-        CachePrivateSession privateSession = privateSessionProvider.getPrivateSession(privateSessionId);
-        if (!userProvider.hasUser(senderId)) {
-            throw new BusinessLogicException("user does not exist");
-        }
-        if (privateSession == null) {
-            throw new BusinessLogicException("session does not exist");
-        }
-
+        validateCreate(senderId, content, replyToId, privateSessionId);
         DirectMessage directMessage = directMessageBuilder(senderId, content, replyToId, privateSessionId);
         directMessageRepository.save(directMessage);
 
@@ -106,5 +102,42 @@ public class CreateDirectMessageService {
                 .payload(privateMessagePayload)
                 .destination(WebsocketDestination.PRIVATE_SESSION.getDestination(privateSessionId))
                 .build();
+    }
+
+    private void validateCreate(Long senderId, String content, Long replyToId, Long privateSessionId) {
+        // [FIX BUG 6] Chặn content null hoặc toàn khoảng trắng thay vì lưu thẳng NULL xuống DB.
+        if (content == null || content.isBlank()) {
+            throw new BusinessLogicException("Message content must not be blank");
+        }
+
+        if (!userProvider.hasUser(senderId)) {
+            throw new BusinessLogicException("user does not exist");
+        }
+
+        CachePrivateSession privateSession = privateSessionProvider.getPrivateSession(privateSessionId);
+        if (privateSession == null) {
+            throw new BusinessLogicException("session does not exist");
+        }
+
+        // [FIX BUG 2] Chỉ 1 trong 2 người thuộc session mới được phép gửi tin vào session này.
+        boolean isParticipant = senderId.equals(privateSession.getConnectorId())
+                || senderId.equals(privateSession.getReceiverId());
+        if (!isParticipant) {
+            throw new BusinessLogicException("User does not belong to this session");
+        }
+
+        // [FIX BUG 3 - IDOR] Nếu có replyToId, tin nhắn gốc phải tồn tại và thuộc ĐÚNG session này.
+        if (replyToId != null) {
+            CacheDirectMessage replyTarget = directMessageProvider.getMessage(replyToId);
+            if (replyTarget == null) {
+                throw new BusinessLogicException("Replied message not found");
+            }
+            if (!privateSessionId.equals(replyTarget.getSessionId())) {
+                throw new BusinessLogicException("Cannot reply to a message from another session");
+            }
+            if (DELETED_STATUS.equals(replyTarget.getStatus())) {
+                throw new BusinessLogicException("Cannot reply to a deleted message");
+            }
+        }
     }
 }

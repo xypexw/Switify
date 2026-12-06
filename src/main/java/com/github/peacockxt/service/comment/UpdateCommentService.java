@@ -40,7 +40,11 @@ public class UpdateCommentService {
         CacheMembership membership = membershipProvider.getMembership(membershipId);
         CachePost post = postProvider.getPost(postId);
 
-        commentPolicy.validateUpdateComment(userId, membership, post, comment);
+        // [FIX BUG 3 & 5] Policy sẽ kiểm tra newContent != blank và post.getPostId().equals(comment.getPostId()).
+        commentPolicy.validateUpdateComment(userId, membership, post, comment, newContent);
+
+        // --- Phần logic lõi bên dưới giữ nguyên 100% ---
+        comment.setContent(newContent);
 
         comment.setContent(newContent);
         comment.setStatus(EDITED_STATUS);

@@ -1,9 +1,11 @@
 package com.github.peacockxt.infrastructure.storage;
 
+import com.github.peacockxt.dto.response.UploadPolicyResponse;
 import com.github.peacockxt.models.customexception.BusinessLogicException;
 import io.minio.MinioClient;
 import io.minio.PostPolicy;
 import io.minio.RemoveObjectArgs;
+import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -22,7 +24,6 @@ public class PublicStorageUploader {
 
     private static final String CONTENT_TYPE_FIELD = "Content-Type";
     private static final String OBJECT_KEY_FIELD = "key";
-    private static final String UPLOAD_URL_FIELD = "uploadUrl";
     private static final String META_TYPE_FIELD = "x-amz-meta-type";
     private static final String META_TICKET_FIELD = "x-amz-meta-ticket";
     private static final int POLICY_EXPIRATION_MINUTES = 30;
@@ -30,6 +31,7 @@ public class PublicStorageUploader {
 
     private final MinioClient minioClient;
 
+    @Getter
     @Value("${minio.public.bucket-name}")
     private String bucketName;
 
@@ -40,23 +42,22 @@ public class PublicStorageUploader {
         this.minioClient = minioClient;
     }
 
-    public String getBucketName() {
-        return bucketName;
-    }
-
     /**
      * Generates a strictly locked PostPolicy formData payload for WebP uploads to the public bucket.
      */
-    public Map<String, String> getUploadPolicy(String objectKey, String metaType, String ticketId, long maxFileSize) {
+    public UploadPolicyResponse getUploadPolicy(String objectKey, String metaType, String ticketId, long maxFileSize) {
         try {
             PostPolicy policy = buildUploadPolicy(objectKey, metaType, ticketId, maxFileSize);
-            Map<String, String> formData = new LinkedHashMap<>(minioClient.getPresignedPostFormData(policy));
-            formData.put(OBJECT_KEY_FIELD, objectKey);
-            formData.put(CONTENT_TYPE_FIELD, ALLOWED_CONTENT_TYPE);
-            formData.put(META_TYPE_FIELD, metaType);
-            formData.put(META_TICKET_FIELD, ticketId);
-            formData.put(UPLOAD_URL_FIELD, normalizeBaseUrl(publicBaseUrl) + "/" + bucketName);
-            return formData;
+            Map<String, String> fields = new LinkedHashMap<>(minioClient.getPresignedPostFormData(policy));
+            fields.put(OBJECT_KEY_FIELD, objectKey);
+            fields.put(CONTENT_TYPE_FIELD, ALLOWED_CONTENT_TYPE);
+            fields.put(META_TYPE_FIELD, metaType);
+            fields.put(META_TICKET_FIELD, ticketId);
+            // [FIX BUG 1 - S3 Best Practice] Không nhét uploadUrl vào map fields đã ký
+            // để client gửi nguyên map fields lên MinIO không bị 403 Extra input fields.
+            String uploadUrl = normalizeBaseUrl(publicBaseUrl) + "/" + bucketName;
+            return new UploadPolicyResponse(uploadUrl, fields);
+
         } catch (Exception exception) {
             throw new RuntimeException("Failed to generate public upload policy: " + exception.getMessage(), exception);
         }
@@ -80,8 +81,12 @@ public class PublicStorageUploader {
         if (objectName == null || objectName.isBlank() || objectName.contains("..") || objectName.contains("\\")) {
             throw new BusinessLogicException("Invalid objectName");
         }
-        String cleanKey = objectName.startsWith("/") ? objectName.substring(1) : objectName;
-        if (cleanKey.isBlank()) {
+        // [FIX BUG 2] Gọt sạch mọi dấu '/' ở đầu (vd: "///a.webp" -> "a.webp")
+        // thay vì chỉ cắt đúng 1 ký tự như trước.
+        String cleanKey = objectName.trim().replaceFirst("^/+", "");
+
+        // Chặn trường hợp toàn dấu '/' ("///") hoặc chứa "//" lặp giữa đường dẫn ("a//b.webp")
+        if (cleanKey.isBlank() || cleanKey.contains("//")) {
             throw new BusinessLogicException("Invalid objectName");
         }
         return normalizeBaseUrl(publicBaseUrl) + "/" + bucketName + "/" + cleanKey;

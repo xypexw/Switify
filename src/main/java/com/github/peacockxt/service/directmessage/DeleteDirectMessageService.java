@@ -36,17 +36,30 @@ public class DeleteDirectMessageService {
             throw new BusinessLogicException("session not found");
         }
 
-        boolean isParticipant = privateSession.getConnectorId().equals(currentUserId)
-                || privateSession.getReceiverId().equals(currentUserId);
-
+        boolean isParticipant = currentUserId.equals(privateSession.getConnectorId())
+                || currentUserId.equals(privateSession.getReceiverId());
         if (!isParticipant) {
             throw new BusinessLogicException("user do not belong to this session");
         }
 
         DirectMessage message = directMessageRepository.getDirectMessageByMessageId(directMessageId);
-
         if (message == null) {
             throw new BusinessLogicException("message not found");
+        }
+
+        // [FIX BUG 4 - Cross-session IDOR] Chặn dùng session 1 trên URL để xóa tin nhắn thuộc session 2.
+        if (!privateSessionId.equals(message.getSessionId())) {
+            throw new BusinessLogicException("Message does not belong to this session");
+        }
+
+        // [FIX BUG 4 - Ownership] Chỉ người gửi mới có quyền xóa tin nhắn của chính mình trong DM.
+        if (!currentUserId.equals(message.getSenderId())) {
+            throw new BusinessLogicException("Only the sender can delete this message");
+        }
+
+        // Tránh xóa lặp và bắn event thừa lên RabbitMQ.
+        if (DELETED_STATUS.equals(message.getStatus())) {
+            throw new BusinessLogicException("Message is already deleted");
         }
 
         message.setStatus(DELETED_STATUS);

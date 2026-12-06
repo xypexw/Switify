@@ -3,9 +3,12 @@ package com.github.peacockxt.service.event;
 import com.github.peacockxt.dto.response.EventResponse;
 import com.github.peacockxt.infrastructure.cache.EventRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheEvent;
+import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
+import com.github.peacockxt.infrastructure.cache.models.CacheTeam;
 import com.github.peacockxt.models.Event;
 import com.github.peacockxt.models.customexception.BusinessLogicException;
 import com.github.peacockxt.repository.implementation.EventRepository;
+import com.github.peacockxt.service.provider.MembershipProvider;
 import com.github.peacockxt.service.provider.TeamProvider;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -23,34 +26,58 @@ public class ReadEventService {
     private final EventRepository eventRepository;
     private final EventRedisDao eventRedisDao;
     private final TeamProvider teamProvider;
+    private final MembershipProvider membershipProvider;
+
     private static final int PAGE_SIZE = 20;
     private static final PageRequest PAGE_REQUEST = PageRequest.of(0, PAGE_SIZE);
     private static final int DEFAULT_LIMIT = 500;
     private static final String DELETED_STATUS = "DELETED";
 
-    public List<EventResponse> readEvent(Long teamId, Long cursorId) {
-        if (!teamProvider.hasTeam(teamId)) {
-            throw new BusinessLogicException("Team does not exist");
-        }
-
+    public List<EventResponse> readEvent(Long teamId, Long cursorId, Long userId, Long membershipId) {
+        validateReadAccess(teamId, userId, membershipId);
         List<Long> indexes = getEventIds(teamId, cursorId);
         if (indexes.isEmpty()) {
             return Collections.emptyList();
         }
 
         List<CacheEvent> result = getEvents(teamId, indexes);
-        Map<Long, Long> regCounts = eventRedisDao.getRegistrationCountsBatch(indexes);
 
         List<EventResponse> responses = new ArrayList<>(result.size());
         for (CacheEvent event : result) {
             if (event == null || DELETED_STATUS.equals(event.getStatus())) {
                 continue;
             }
-            long delta = regCounts.getOrDefault(event.getEventId(), 0L);
-            responses.add(mapToResponse(event, delta));
+            responses.add(mapToResponse(event));
         }
 
         return responses;
+    }
+
+    /**
+     * Self-contained guard của riêng ReadEventService.
+     */
+    private void validateReadAccess(Long teamId, Long userId, Long membershipId) {
+        // [FIX BUG 2] Không dùng teamProvider.hasTeam() vì nó bỏ qua status DELETED.
+        // Lấy CacheTeam để kiểm tra cả tồn tại lẫn trạng thái chưa bị xóa mềm.
+        CacheTeam team = teamProvider.getTeam(teamId);
+        if (team == null || DELETED_STATUS.equals(team.getStatus())) {
+            throw new BusinessLogicException("Team does not exist");
+        }
+
+        // [FIX BUG 1] Bắt buộc có thông tin người gọi và thuộc đúng teamId này.
+        if (userId == null || membershipId == null) {
+            throw new BusinessLogicException("Missing authentication headers");
+        }
+        CacheMembership membership = membershipProvider.getMembership(membershipId);
+        if (membership == null) {
+            throw new BusinessLogicException("Membership does not exist");
+        }
+        if (!userId.equals(membership.getUserId())) {
+            throw new BusinessLogicException("User ID does not match membership");
+        }
+        if (!teamId.equals(membership.getTeamId())) {
+            throw new BusinessLogicException("User does not belong to this team");
+        }
     }
 
     private List<CacheEvent> getEvents(Long teamId, List<Long> eventIds) {
@@ -118,8 +145,7 @@ public class ReadEventService {
         }
     }
 
-    private EventResponse mapToResponse(CacheEvent event, long registrationDelta) {
-        int baseAttend = event.getNumberAttend() != null ? event.getNumberAttend() : 0;
+    private EventResponse mapToResponse(CacheEvent event) {
         return EventResponse.builder()
                 .eventId(event.getEventId())
                 .title(event.getTitle())
@@ -129,7 +155,6 @@ public class ReadEventService {
                 .endTime(event.getEndTime())
                 .createAt(event.getCreateAt())
                 .createBy(event.getCreateBy())
-                .numberAttend(baseAttend + (int) registrationDelta)
                 .build();
     }
 
@@ -143,7 +168,6 @@ public class ReadEventService {
                 .createAt(entity.getCreateAt())
                 .startTime(entity.getStartTime())
                 .endTime(entity.getEndTime())
-                .numberAttend(entity.getNumberAttend())
                 .teamId(entity.getTeamId())
                 .build();
     }

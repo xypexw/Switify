@@ -1,0 +1,949 @@
+asyncapi: 3.0.0
+info:
+  title: PeacockXTR Server-Pub WebSocket AsyncAPI
+  version: 1.0.0
+  description: |
+    Authoritative AsyncAPI specification for all server-pushed STOMP-over-WebSocket events in PeacockXTR.
+
+    ### Architecture Summary
+    - **Read-Only WebSocket Model:** Clients NEVER send business messages (`SEND`, `ACK`, etc.) over STOMP.
+      Every mutation enters via REST -> MySQL `@Transactional` commit -> `LocalEventDispatcher` (`afterCommit()`)
+      -> RabbitMQ Direct Exchange (`the.direct.exchange`) -> per-node `AnonymousQueue` (`DynamicBindingInstaller`)
+      -> `DirectMessageListener` -> `SimpMessagingTemplate` -> Client.
+    - **Authentication:** Issue a single-use 30s ticket via `POST /api/v1/ws-ticket`, then connect to
+      `/ws?ticket={uuid}&destination={ENUM}&targetId={snowflakeId}` (or `/ws-sockjs`).
+      Each WebSocket session is locked to **one** verified destination at handshake (`WS_DESTINATION`).
+    - **Wire Envelope:** Every outbound STOMP frame body is wrapped in `SocketEvent<T>`:
+      `{ "eventType": "<STRING>", "timestamp": "<number|string>", "data": { ... } }`.
+    - **Important Serialization Quirks (Verified Against Java DTOs & `JacksonConfig`):**
+      1. `ChannelPayload`, `CommentPayload`, `EmojiPayload`, `MessagePayload`, `PostPayload`, `PrivateMessagePayload`,
+         and `TeamPayload` serialize all Snowflake `Long` IDs as **strings** (`ToStringSerializer`) and omit null fields
+         (`@JsonInclude(NON_NULL)`).
+      2. **`EventPayload` is an exception:** It lacks `ToStringSerializer` and `@JsonInclude(NON_NULL)`, so
+         `eventId`, `createBy`, and `teamId` serialize as JSON integers (64-bit `Long`, beware JS 53-bit `Number` precision)
+         and unset fields serialize as explicit `null`.
+      3. `JacksonConfig` uses `new ObjectMapper()` + `JavaTimeModule()` without disabling `WRITE_DATES_AS_TIMESTAMPS`,
+         so `Instant` (`SocketEvent.timestamp`) and `LocalDateTime` fields follow Jackson's numeric timestamp/array defaults
+         unless overridden in environment configuration.
+
+servers:
+  gatewayWs:
+    host: "{host}:9080"
+    pathname: /ws
+    protocol: ws
+    protocolVersion: STOMP 1.2
+    description: Native WebSocket endpoint behind APISIX Gateway (Route 2)
+    variables:
+      host:
+        default: localhost
+        description: APISIX Gateway or Cloudflare Tunnel host
+    security:
+      - $ref: "#/components/securitySchemes/wsTicketQuery"
+  gatewaySockJs:
+    host: "{host}:9080"
+    pathname: /ws-sockjs
+    protocol: ws
+    protocolVersion: STOMP 1.2
+    description: SockJS fallback endpoint behind APISIX Gateway (heartbeat 15s)
+    variables:
+      host:
+        default: localhost
+    security:
+      - $ref: "#/components/securitySchemes/wsTicketQuery"
+
+defaultContentType: application/json
+
+channels:
+  teamTopic:
+    address: /topic/team.{teamId}
+    title: Team Topic Channel
+    description: |
+      Broadcast destination for team lifecycle, channel CRUD, forum posts, calendar events,
+      and custom emojis (`WebsocketDestination.TEAM`, handshake `destination=TEAM&targetId={teamId}`).
+    parameters:
+      teamId:
+        description: Snowflake ID of the target Team (`Long` serialized as decimal string)
+        examples:
+          - "7650000000001"
+    messages:
+      CreateTeamEvent:
+        $ref: "#/components/messages/CreateTeamEvent"
+      UpdateTeamEvent:
+        $ref: "#/components/messages/UpdateTeamEvent"
+      DeleteTeamEvent:
+        $ref: "#/components/messages/DeleteTeamEvent"
+      CreateChannelEvent:
+        $ref: "#/components/messages/CreateChannelEvent"
+      UpdateChannelEvent:
+        $ref: "#/components/messages/UpdateChannelEvent"
+      DeleteChannelEvent:
+        $ref: "#/components/messages/DeleteChannelEvent"
+      CreatePostEvent:
+        $ref: "#/components/messages/CreatePostEvent"
+      UpdatePostEvent:
+        $ref: "#/components/messages/UpdatePostEvent"
+      DeletePostEvent:
+        $ref: "#/components/messages/DeletePostEvent"
+      CreateEventEvent:
+        $ref: "#/components/messages/CreateEventEvent"
+      DeleteEventEvent:
+        $ref: "#/components/messages/DeleteEventEvent"
+      CreateEmojiEvent:
+        $ref: "#/components/messages/CreateEmojiEvent"
+      DeleteEmojiEvent:
+        $ref: "#/components/messages/DeleteEmojiEvent"
+
+  channelTopic:
+    address: /topic/channel.{channelId}
+    title: Channel Message Topic
+    description: |
+      Broadcast destination for realtime messages inside a specific Channel, including text messages
+      and MinIO webhook-committed `MESSAGE_FILE` attachments
+      (`WebsocketDestination.CHANNEL`, handshake `destination=CHANNEL&targetId={channelId}`).
+    parameters:
+      channelId:
+        description: Snowflake ID of the target Channel
+        examples:
+          - "7650002000001"
+    messages:
+      CreateMessageEvent:
+        $ref: "#/components/messages/CreateMessageEvent"
+      UpdateMessageEvent:
+        $ref: "#/components/messages/UpdateMessageEvent"
+      DeleteMessageEvent:
+        $ref: "#/components/messages/DeleteMessageEvent"
+
+  postTopic:
+    address: /topic/post.{postId}
+    title: Post Comment Topic
+    description: |
+      Broadcast destination for realtime comments on a specific Post, including text comments
+      and MinIO webhook-committed `COMMENT_FILE` attachments
+      (`WebsocketDestination.POST`, handshake `destination=POST&targetId={postId}`).
+    parameters:
+      postId:
+        description: Snowflake ID of the target Post
+        examples:
+          - "7650004000001"
+    messages:
+      CreateCommentEvent:
+        $ref: "#/components/messages/CreateCommentEvent"
+      UpdateCommentEvent:
+        $ref: "#/components/messages/UpdateCommentEvent"
+      DeleteCommentEvent:
+        $ref: "#/components/messages/DeleteCommentEvent"
+
+  privateSessionTopic:
+    address: /topic/session.{sessionId}
+    title: Private Session Direct Message Topic
+    description: |
+      Broadcast destination for 1-on-1 direct messages inside a PrivateSession, including text DMs
+      and MinIO webhook-committed `DM_FILE` attachments
+      (`WebsocketDestination.PRIVATE_SESSION`, handshake `destination=PRIVATE_SESSION&targetId={sessionId}`).
+    parameters:
+      sessionId:
+        description: Snowflake ID of the target PrivateSession
+        examples:
+          - "7650008000001"
+    messages:
+      CreatePrivateMessageEvent:
+        $ref: "#/components/messages/CreatePrivateMessageEvent"
+      UpdatePrivateMessageEvent:
+        $ref: "#/components/messages/UpdatePrivateMessageEvent"
+      DeletedPrivateMessageEvent:
+        $ref: "#/components/messages/DeletedPrivateMessageEvent"
+
+  userTopic:
+    address: /topic/user.{userId}
+    title: Personal User Topic (Reserved)
+    description: |
+      Reserved personal user-level notification topic (`WebsocketDestination.USER`, handshake `destination=USER`).
+      Handshake authorization is active, though no backend service currently publishes events to this channel.
+    parameters:
+      userId:
+        description: Snowflake ID of the authenticated User resolved from `WS_TICKET`
+        examples:
+          - "7650000000002"
+    messages:
+      ReservedUserNotification:
+        $ref: "#/components/messages/ReservedUserNotification"
+
+operations:
+  publishTeamEvents:
+    action: send
+    channel:
+      $ref: "#/channels/teamTopic"
+    summary: Server pushes Team, Channel, Post, Event, and Emoji events to subscribed team members
+    messages:
+      - $ref: "#/channels/teamTopic/messages/CreateTeamEvent"
+      - $ref: "#/channels/teamTopic/messages/UpdateTeamEvent"
+      - $ref: "#/channels/teamTopic/messages/DeleteTeamEvent"
+      - $ref: "#/channels/teamTopic/messages/CreateChannelEvent"
+      - $ref: "#/channels/teamTopic/messages/UpdateChannelEvent"
+      - $ref: "#/channels/teamTopic/messages/DeleteChannelEvent"
+      - $ref: "#/channels/teamTopic/messages/CreatePostEvent"
+      - $ref: "#/channels/teamTopic/messages/UpdatePostEvent"
+      - $ref: "#/channels/teamTopic/messages/DeletePostEvent"
+      - $ref: "#/channels/teamTopic/messages/CreateEventEvent"
+      - $ref: "#/channels/teamTopic/messages/DeleteEventEvent"
+      - $ref: "#/channels/teamTopic/messages/CreateEmojiEvent"
+      - $ref: "#/channels/teamTopic/messages/DeleteEmojiEvent"
+
+  publishChannelMessageEvents:
+    action: send
+    channel:
+      $ref: "#/channels/channelTopic"
+    summary: Server pushes Channel Message create, edit, and tombstone delete events
+    messages:
+      - $ref: "#/channels/channelTopic/messages/CreateMessageEvent"
+      - $ref: "#/channels/channelTopic/messages/UpdateMessageEvent"
+      - $ref: "#/channels/channelTopic/messages/DeleteMessageEvent"
+
+  publishPostCommentEvents:
+    action: send
+    channel:
+      $ref: "#/channels/postTopic"
+    summary: Server pushes Post Comment create, update, and soft-delete events
+    messages:
+      - $ref: "#/channels/postTopic/messages/CreateCommentEvent"
+      - $ref: "#/channels/postTopic/messages/UpdateCommentEvent"
+      - $ref: "#/channels/postTopic/messages/DeleteCommentEvent"
+
+  publishPrivateSessionEvents:
+    action: send
+    channel:
+      $ref: "#/channels/privateSessionTopic"
+    summary: Server pushes 1-on-1 Direct Message create, update, and tombstone delete events
+    messages:
+      - $ref: "#/channels/privateSessionTopic/messages/CreatePrivateMessageEvent"
+      - $ref: "#/channels/privateSessionTopic/messages/UpdatePrivateMessageEvent"
+      - $ref: "#/channels/privateSessionTopic/messages/DeletedPrivateMessageEvent"
+
+  publishUserEvents:
+    action: send
+    channel:
+      $ref: "#/channels/userTopic"
+    summary: Reserved operation for user-targeted notifications (currently no active publisher)
+    messages:
+      - $ref: "#/channels/userTopic/messages/ReservedUserNotification"
+
+components:
+  securitySchemes:
+    wsTicketQuery:
+      type: apiKey
+      in: user
+      description: |
+        Single-use UUID ticket obtained from `POST /api/v1/ws-ticket` (30s TTL) passed via query params:
+        `?ticket=<uuid>&destination=<TEAM|CHANNEL|POST|PRIVATE_SESSION|USER>&targetId=<snowflakeId>`
+
+  messages:
+    # ---- TEAM EVENTS ----
+    CreateTeamEvent:
+      name: CREATE_TEAM
+      title: Team Created
+      summary: Published by `CreateTeamService` after committing a new Team
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: CREATE_TEAM
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/TeamPayload"
+      examples:
+        - name: createTeamExample
+          payload:
+            eventType: CREATE_TEAM
+            timestamp: 1733156611.123456
+            data:
+              teamId: "7650000000011"
+              name: Phoenix Engineering
+              description: Core backend systems
+              status: DEFAULT
+              type: ENGINEERING
+
+    UpdateTeamEvent:
+      name: UPDATE_TEAM
+      title: Team Updated (Not Yet Dispatched)
+      summary: Defined in `UpdateTeamService.internalEventBuilder`, currently NOT dispatched via `LocalEventDispatcher`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: UPDATE_TEAM
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/TeamPayload"
+
+    DeleteTeamEvent:
+      name: DELETE_TEAM
+      title: Team Deleted (Not Yet Dispatched)
+      summary: Defined in `DeleteTeamService.internalEventBuilder`, currently NOT dispatched via `LocalEventDispatcher`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: DELETE_TEAM
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/TeamPayload"
+
+    # ---- CHANNEL EVENTS ----
+    CreateChannelEvent:
+      name: CREATE_CHANNEL
+      title: Channel Created
+      summary: Published by `CreateChannelService` to `/topic/team.{teamId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: CREATE_CHANNEL
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/ChannelPayload"
+      examples:
+        - name: createChannelExample
+          payload:
+            eventType: CREATE_CHANNEL
+            timestamp: 1733156611.123456
+            data:
+              channelId: "7650002000090"
+              name: backend-alerts
+              description: Production alerts
+              status: DEFAULT
+              teamId: "7650000000001"
+              createAt: [2026, 12, 2, 16, 20, 0]
+
+    UpdateChannelEvent:
+      name: UPDATE_CHANNEL
+      title: Channel Updated
+      summary: Published by `UpdateChannelService` to `/topic/team.{teamId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: UPDATE_CHANNEL
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/ChannelPayload"
+      examples:
+        - name: updateChannelExample
+          payload:
+            eventType: UPDATE_CHANNEL
+            timestamp: 1733156615.0
+            data:
+              channelId: "7650002000090"
+              name: backend-incidents
+              description: Updated channel topic
+              status: EDITED
+              teamId: "7650000000001"
+
+    DeleteChannelEvent:
+      name: DELETE_CHANNEL
+      title: Channel Deleted
+      summary: Published by `DeleteChannelService` to `/topic/team.{teamId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: DELETE_CHANNEL
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/ChannelPayload"
+      examples:
+        - name: deleteChannelExample
+          payload:
+            eventType: DELETE_CHANNEL
+            timestamp: 1733156620.0
+            data:
+              channelId: "7650002000090"
+              status: DELETED
+              teamId: "7650000000001"
+
+    # ---- POST EVENTS ----
+    CreatePostEvent:
+      name: CREATE_POST
+      title: Post Created
+      summary: Published by `CreatePostService` to `/topic/team.{teamId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: CREATE_POST
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/PostPayload"
+      examples:
+        - name: createPostExample
+          payload:
+            eventType: CREATE_POST
+            timestamp: 1733156630.0
+            data:
+              postId: "7650004000090"
+              title: RFC Redis CacheModels
+              description: Decoupling cache POJOs from Hibernate entities
+              status: DEFAULT
+              createAt: [2026, 12, 2, 16, 23, 0]
+              updateAt: [2026, 12, 2, 16, 23, 0]
+              createBy: "7650000000002"
+              updateBy: "7650000000002"
+              teamId: "7650000000001"
+
+    UpdatePostEvent:
+      name: UPDATE_POST
+      title: Post Updated
+      summary: Published by `UpdatePostService` to `/topic/team.{teamId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: UPDATE_POST
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/PostPayload"
+
+    DeletePostEvent:
+      name: DELETE_POST
+      title: Post Deleted
+      summary: Published by `DeletePostService` to `/topic/team.{teamId}` (`postId` and `teamId` populated)
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: DELETE_POST
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/PostPayload"
+      examples:
+        - name: deletePostExample
+          payload:
+            eventType: DELETE_POST
+            timestamp: 1733156640.0
+            data:
+              postId: "7650004000090"
+              teamId: "7650000000001"
+
+    # ---- EVENT (CALENDAR) EVENTS ----
+    CreateEventEvent:
+      name: CREATE_EVENT
+      title: Team Event Created
+      summary: Published by `CreateEventService` to `/topic/team.{teamId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: CREATE_EVENT
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/EventPayload"
+
+    DeleteEventEvent:
+      name: DELETE_EVENT
+      title: Team Event Deleted
+      summary: Published by `DeleteEventService` to `/topic/team.{teamId}` (`eventId` and `status="DELETED"` populated)
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: DELETE_EVENT
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/EventPayload"
+
+    # ---- CUSTOM EMOJI EVENTS ----
+    CreateEmojiEvent:
+      name: CREATE_EMOJI
+      title: Custom Emoji Created
+      summary: Published by `EmojiService.createEmoji` (triggered by authenticated MinIO webhook on `SERVER_EMOJI`)
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: CREATE_EMOJI
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/EmojiPayload"
+      examples:
+        - name: createEmojiExample
+          payload:
+            eventType: CREATE_EMOJI
+            timestamp: 1733156650.0
+            data:
+              emojiId: "7650007000055"
+              imageUrl: "emojis/7650000000001/9b1deb4d.webp"
+              status: DEFAULT
+
+    DeleteEmojiEvent:
+      name: DELETE_EMOJI
+      title: Custom Emoji Deleted
+      summary: Published by `EmojiService.deleteEmoji` to `/topic/team.{teamId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: DELETE_EMOJI
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/EmojiPayload"
+      examples:
+        - name: deleteEmojiExample
+          payload:
+            eventType: DELETE_EMOJI
+            timestamp: 1733156655.0
+            data:
+              emojiId: "7650007000055"
+              status: DELETED
+
+    # ---- CHANNEL MESSAGE EVENTS ----
+    CreateMessageEvent:
+      name: CREATE_MESSAGE
+      title: Channel Message Created
+      summary: Published by `CreateMessageService` (via REST text send or MinIO webhook `MESSAGE_FILE` attachment)
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: CREATE_MESSAGE
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/MessagePayload"
+      examples:
+        - name: createTextMessage
+          payload:
+            eventType: CREATE_MESSAGE
+            timestamp: 1733156660.0
+            data:
+              messageId: "7650003000501"
+              content: '{"type":"text","contentPayload":"Hello team!"}'
+              senderId: "7650000000002"
+              createAt: [2026, 12, 2, 16, 24, 20]
+              updateAt: [2026, 12, 2, 16, 24, 20]
+              status: DEFAULT
+              channelId: "7650002000001"
+        - name: createFileMessageWebhook
+          payload:
+            eventType: CREATE_MESSAGE
+            timestamp: 1733156662.0
+            data:
+              messageId: "7650003000502"
+              content: '{"type":"pdf","contentPayload":"reportX.pdf","fileKey":"channels/7650002000001/uuid_reportX.pdf","fileName":"reportX.pdf","mimeType":"application/pdf","fileSize":245812}'
+              senderId: "7650000000002"
+              createAt: [2026, 12, 2, 16, 24, 22]
+              updateAt: [2026, 12, 2, 16, 24, 22]
+              status: DEFAULT
+              channelId: "7650002000001"
+
+    UpdateMessageEvent:
+      name: UPDATE_MESSAGE
+      title: Channel Message Edited
+      summary: Published by `EditMessageService` to `/topic/channel.{channelId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: UPDATE_MESSAGE
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/MessagePayload"
+
+    DeleteMessageEvent:
+      name: DELETE_MESSAGE
+      title: Channel Message Deleted (Tombstone)
+      summary: Published by `DeleteMessageService` with `status="DELETED"` and `content="Message has been deleted"`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: DELETE_MESSAGE
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/MessagePayload"
+      examples:
+        - name: deleteMessageTombstone
+          payload:
+            eventType: DELETE_MESSAGE
+            timestamp: 1733156670.0
+            data:
+              messageId: "7650003000501"
+              channelId: "7650002000001"
+              status: DELETED
+              content: Message has been deleted
+
+    # ---- POST COMMENT EVENTS ----
+    CreateCommentEvent:
+      name: CREATE_COMMENT
+      title: Post Comment Created
+      summary: Published by `CreateCommentService` (via REST or MinIO webhook `COMMENT_FILE` attachment)
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: CREATE_COMMENT
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/CommentPayload"
+
+    UpdateCommentEvent:
+      name: UPDATE_COMMENT
+      title: Post Comment Updated
+      summary: Published by `UpdateCommentService` to `/topic/post.{postId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: UPDATE_COMMENT
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/CommentPayload"
+
+    DeleteCommentEvent:
+      name: DELETE_COMMENT
+      title: Post Comment Deleted
+      summary: Published by `DeleteCommentService` with `status="DELETED"` and `content="COMMENT HAS BEEN DELETED"`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: DELETE_COMMENT
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/CommentPayload"
+
+    # ---- DIRECT MESSAGE EVENTS ----
+    CreatePrivateMessageEvent:
+      name: CREATE_PRIVATE_MESSAGE
+      title: Direct Message Created
+      summary: Published by `CreateDirectMessageService` (via REST or MinIO webhook `DM_FILE` attachment)
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: CREATE_PRIVATE_MESSAGE
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/PrivateMessagePayload"
+
+    UpdatePrivateMessageEvent:
+      name: UPDATE_PRIVATE_MESSAGE
+      title: Direct Message Edited
+      summary: Published by `UpdateDirectMessageService` to `/topic/session.{sessionId}`
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: UPDATE_PRIVATE_MESSAGE
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/PrivateMessagePayload"
+
+    DeletedPrivateMessageEvent:
+      name: DELETED_PRIVATE_MESSAGE
+      title: Direct Message Deleted (Tombstone)
+      summary: |
+        Published by `DeleteDirectMessageService` (note exact eventType spelling `DELETED_PRIVATE_MESSAGE`
+        and content `"Message have been deleted"`)
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+            const: DELETED_PRIVATE_MESSAGE
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            $ref: "#/components/schemas/PrivateMessagePayload"
+      examples:
+        - name: deletedDmTombstone
+          payload:
+            eventType: DELETED_PRIVATE_MESSAGE
+            timestamp: 1733156680.0
+            data:
+              messageId: "7650009000201"
+              content: Message have been deleted
+              status: DELETED
+              updatedAt: [2026, 12, 2, 16, 24, 40]
+
+    # ---- RESERVED USER EVENT ----
+    ReservedUserNotification:
+      name: RESERVED_USER_NOTIFICATION
+      title: Reserved User Notification
+      summary: Placeholder message documenting the reserved `/topic/user.{userId}` destination
+      payload:
+        type: object
+        required: [eventType, timestamp, data]
+        properties:
+          eventType:
+            type: string
+          timestamp:
+            $ref: "#/components/schemas/SocketTimestamp"
+          data:
+            type: object
+            additionalProperties: true
+
+  schemas:
+    SocketTimestamp:
+      description: |
+        `java.time.Instant` from `SocketEvent.timestamp`. Serializes via Jackson `JavaTimeModule`
+        (numeric epoch seconds with nanoseconds by default in `JacksonConfig`, or ISO-8601 string if overridden).
+      oneOf:
+        - type: number
+        - type: string
+          format: date-time
+
+    LocalDateTimeValue:
+      description: |
+        `java.time.LocalDateTime` serialized via Jackson `JavaTimeModule` (JSON integer array
+        `[yyyy,MM,dd,HH,mm,ss,nanos]` by default in `JacksonConfig`, or ISO-8601 string if configured).
+      oneOf:
+        - type: array
+          items:
+            type: integer
+        - type: string
+          format: date-time
+
+    TeamPayload:
+      type: object
+      description: "`dto.event.TeamPayload` (`@JsonInclude(NON_NULL)`, Snowflake IDs serialized as strings)"
+      properties:
+        teamId:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        status:
+          type: string
+          enum: [DEFAULT, UPDATED, DELETED]
+        type:
+          type: string
+
+    ChannelPayload:
+      type: object
+      description: "`dto.event.ChannelPayload` (`@JsonInclude(NON_NULL)`, Snowflake IDs serialized as strings)"
+      properties:
+        channelId:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        status:
+          type: string
+          enum: [DEFAULT, EDITED, DELETED]
+        teamId:
+          type: string
+        createAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+
+    PostPayload:
+      type: object
+      description: "`dto.event.PostPayload` (`@JsonInclude(NON_NULL)`, Snowflake IDs serialized as strings)"
+      properties:
+        postId:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        status:
+          type: string
+          enum: [DEFAULT, UPDATED, DELETED]
+        createAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+        updateAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+        createBy:
+          type: string
+        updateBy:
+          type: string
+        teamId:
+          type: string
+
+    EventPayload:
+      type: object
+      description: |
+        `dto.event.EventPayload` (NOTE: lacks `@JsonInclude(NON_NULL)` and `ToStringSerializer`,
+        so `eventId`, `createBy`, and `teamId` serialize as JSON `int64` integers and unset fields emit `null`).
+      properties:
+        eventId:
+          type: [integer, "null"]
+          format: int64
+        title:
+          type: [string, "null"]
+        content:
+          type: [string, "null"]
+        status:
+          type: [string, "null"]
+        createBy:
+          type: [integer, "null"]
+          format: int64
+        createAt:
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTimeValue"
+            - type: "null"
+        startTime:
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTimeValue"
+            - type: "null"
+        endTime:
+          oneOf:
+            - $ref: "#/components/schemas/LocalDateTimeValue"
+            - type: "null"
+        teamId:
+          type: [integer, "null"]
+          format: int64
+
+    EmojiPayload:
+      type: object
+      description: "`dto.event.EmojiPayload` (`@JsonInclude(NON_NULL)`, Snowflake IDs serialized as strings)"
+      properties:
+        emojiId:
+          type: string
+        emojiName:
+          type: string
+        imageUrl:
+          type: string
+        createBy:
+          type: string
+        teamId:
+          type: string
+        status:
+          type: string
+          enum: [DEFAULT, DELETED]
+
+    MessagePayload:
+      type: object
+      description: |
+        `dto.event.MessagePayload` (`@JsonInclude(NON_NULL)`, Snowflake IDs serialized as strings).
+        For normal/file messages, `content` is a serialized JSON string; for Tombstone deletes,
+        `status="DELETED"` and `content="Message has been deleted"`.
+      properties:
+        messageId:
+          type: string
+        content:
+          type: string
+        senderId:
+          type: string
+        createAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+        updateAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+        status:
+          type: string
+          enum: [DEFAULT, EDITED, DELETED]
+        replyToId:
+          type: string
+        channelId:
+          type: string
+
+    CommentPayload:
+      type: object
+      description: "`dto.event.CommentPayload` (`@JsonInclude(NON_NULL)`, Snowflake IDs serialized as strings)"
+      properties:
+        commentId:
+          type: string
+        content:
+          type: string
+        status:
+          type: string
+          enum: [DEFAULT, EDITED, DELETED]
+        createBy:
+          type: string
+        updateBy:
+          type: string
+        createAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+        updateAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+        replyToId:
+          type: string
+        postId:
+          type: string
+
+    PrivateMessagePayload:
+      type: object
+      description: "`dto.event.PrivateMessagePayload` (`@JsonInclude(NON_NULL)`, Snowflake IDs serialized as strings)"
+      properties:
+        messageId:
+          type: string
+        content:
+          type: string
+        senderId:
+          type: string
+        status:
+          type: string
+          enum: [DEFAULT, EDITED, DELETED]
+        updatedAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+        createAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+        sendAt:
+          $ref: "#/components/schemas/LocalDateTimeValue"
+        replyToId:
+          type: string
+        sessionId:
+          type: string

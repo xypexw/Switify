@@ -2,14 +2,18 @@ package com.github.peacockxt.policy;
 
 import com.github.peacockxt.infrastructure.cache.models.CacheChannel;
 import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
+import com.github.peacockxt.infrastructure.cache.models.CacheMessage;
 import com.github.peacockxt.models.Message;
 import com.github.peacockxt.models.customexception.BusinessLogicException;
 import com.github.peacockxt.service.provider.ChannelProvider;
 import com.github.peacockxt.service.provider.MembershipProvider;
+import com.github.peacockxt.service.provider.MessageProvider;
 import com.github.peacockxt.service.provider.TeamPermission;
 import com.github.peacockxt.service.provider.UserProvider;
 import lombok.AllArgsConstructor;
 import org.springframework.stereotype.Component;
+
+import java.util.Objects;
 
 @Component
 @AllArgsConstructor
@@ -20,56 +24,103 @@ public class MessagePolicy {
     private final TeamPermission teamPermission;
     private final ChannelProvider channelProvider;
     private final UserProvider userProvider;
+    private final MessageProvider messageProvider; // [FIX] Dùng sẵn provider để check replyId có cache
 
-    public void validateCanDeleteMessage(Long channelId, Message message) {
-        validateMessageAndChannel(channelId, message);
-
-        if (!userProvider.hasUser(message.getSenderId())) {
-            throw new BusinessLogicException("User is not authorized to delete this message");
-        }
-    }
-
-    public void validateCanEditMessage(Long channelId, Message message) {
-        validateMessageAndChannel(channelId, message);
-
-        if (!userProvider.hasUser(message.getSenderId())) {
-            throw new BusinessLogicException("User is not authorized to edit this message");
-        }
-    }
-
-    private void validateMessageAndChannel(Long channelId, Message message) {
-        CacheChannel channel = channelProvider.getChannel(channelId);
-        if (channel == null) {
-            throw new BusinessLogicException("Channel with id " + channelId + " does not exist");
-        }
-        if (DELETED_STATUS.equals(channel.getStatus())) {
-            throw new BusinessLogicException("Channel with id " + channelId + " is DELETED");
-        }
-        if (message == null) {
-            throw new BusinessLogicException("Message does not exist");
-        }
-    }
-
+    /**
+     * [GIỮ NGUYÊN SIGNATURE] Để PrivateStorageController gọi không bị vỡ,
+     * đồng thời vá luôn bug cross-team & spoof membership khi xin upload-policy.
+     */
     public void validateCanCreateMessage(Long channelId, Long membershipId, Long userId) {
-        CacheChannel channel = channelProvider.getChannel(channelId);
-        if (channel == null) {
-            throw new BusinessLogicException("Channel with id " + channelId + " does not exist");
-        }
-        if (!userProvider.hasUser(userId)) {
-            throw new BusinessLogicException("User is not exist");
-        }
-        CacheMembership membership = membershipProvider.getMembership(membershipId);
-        if (membership == null) {
-            throw new BusinessLogicException("Membership does not exist");
-        }
+        CacheChannel channel = validateActiveChannel(channelId);
+        validateUserAndMembership(channel, membershipId, userId);
+
         if (teamPermission.isReader(membershipId, userId)) {
             throw new BusinessLogicException("creating message is not allowed for reader membership");
         }
-        if (DELETED_STATUS.equals(channel.getStatus())) {
-            throw new BusinessLogicException("creating message is not allowed for deleted channel");
+    }
+
+    /**
+     * [FIX] Overload cho CreateMessageService: chạy full check quyền ở trên
+     * + chặn content null/blank (fix 500) + chặn replyId chéo channel/team (fix leak).
+     */
+    public void validateCanCreateMessage(
+            Long channelId,
+            Long membershipId,
+            Long userId,
+            String content,
+            Long replyId
+    ) {
+        validateCanCreateMessage(channelId, membershipId, userId);
+        validateContentNotBlank(content);
+
+        if (replyId != null) {
+            CacheMessage replyTarget = messageProvider.getMessage(replyId);
+            if (replyTarget == null || !Objects.equals(channelId, replyTarget.getChannelId())) {
+                throw new BusinessLogicException("Reply target message does not exist in this channel");
+            }
         }
     }
 
+    /**
+     * [FIX] Đủ 4 lớp chặn khi Edit:
+     * 1) Channel hợp lệ + user/membership khớp team & khớp chủ
+     * 2) Message thuộc đúng channelId (chặn cross-channel IDOR)
+     * 3) Đúng tác giả mới được sửa + không sửa tin đã DELETED (chặn hồi sinh tombstone)
+     * 4) Content không null/blank (chặn 500 MySQL NOT NULL)
+     */
+    public void validateCanEditMessage(
+            Long channelId,
+            Message message,
+            Long userId,
+            Long membershipId,
+            String content
+    ) {
+        CacheChannel channel = validateActiveChannel(channelId);
+        validateUserAndMembership(channel, membershipId, userId);
+        validateMessageBelongsToChannel(channelId, message);
+
+        // 1) Check quyền sở hữu trước (không phải tác giả -> chặn ngay)
+        if (!Objects.equals(userId, message.getSenderId())) {
+            throw new BusinessLogicException("User is not authorized to edit this message");
+        }
+        // 2) Tác giả bị giáng xuống READER -> không cho sửa tin cũ
+        if (teamPermission.isReader(membershipId, userId)) {
+            throw new BusinessLogicException("editing message is not allowed for reader membership");
+        }
+        // 3) Check trạng thái & nội dung
+        if (DELETED_STATUS.equals(message.getStatus())) {
+            throw new BusinessLogicException("Cannot edit a deleted message");
+        }
+        validateContentNotBlank(content);
+
+        validateContentNotBlank(content);
+    }
+
+    /**
+     * [FIX] Chặn cross-channel IDOR và non-author khi Delete.
+     */
+    public void validateCanDeleteMessage(
+            Long channelId,
+            Message message,
+            Long userId,
+            Long membershipId
+    ) {
+        CacheChannel channel = validateActiveChannel(channelId);
+        validateUserAndMembership(channel, membershipId, userId);
+        validateMessageBelongsToChannel(channelId, message);
+
+        // Check chính chủ trước khi check DELETED để không lộ trạng thái tin cho người ngoài
+        if (!Objects.equals(userId, message.getSenderId())) {
+            throw new BusinessLogicException("User is not authorized to delete this message");
+        }
+        if (DELETED_STATUS.equals(message.getStatus())) {
+            throw new BusinessLogicException("Message is already deleted");
+        }
+    }
+
+    /**
+     * [GIỮ NGUYÊN] Không đụng signature để PrivateStorageController & ReadMessageService chạy bình thường.
+     */
     public void validateCanReadMessage(Long channelId, Long membershipId) {
         CacheChannel channel = channelProvider.getChannel(channelId);
         if (channel == null) {
@@ -82,8 +133,56 @@ public class MessagePolicy {
         if (membership == null) {
             throw new BusinessLogicException("Membership does not exist");
         }
-        if (!channel.getTeamId().equals(membership.getTeamId())) {
+        if (!Objects.equals(channel.getTeamId(), membership.getTeamId())) {
             throw new BusinessLogicException("membership is not belong to this team");
+        }
+    }
+
+    // --- Helper gom logic dùng chung (KISS) ---
+
+    private CacheChannel validateActiveChannel(Long channelId) {
+        CacheChannel channel = channelProvider.getChannel(channelId);
+        if (channel == null) {
+            throw new BusinessLogicException("Channel with id " + channelId + " does not exist");
+        }
+        if (DELETED_STATUS.equals(channel.getStatus())) {
+            throw new BusinessLogicException("Channel with id " + channelId + " is DELETED");
+        }
+        return channel;
+    }
+
+    private void validateUserAndMembership(CacheChannel channel, Long membershipId, Long userId) {
+        if (userId == null || !userProvider.hasUser(userId)) {
+            throw new BusinessLogicException("User is not exist");
+        }
+        CacheMembership membership = membershipProvider.getMembership(membershipId);
+        if (membership == null) {
+            throw new BusinessLogicException("Membership does not exist");
+        }
+        // [FIX] Chặn user A mượn membershipId của user B (VD: Maya spoof Sarah)
+        if (!Objects.equals(membership.getUserId(), userId)) {
+            throw new BusinessLogicException("Membership does not belong to this user");
+        }
+        // [FIX] Chặn user team 2 gửi/sửa/xóa vào channel team 1
+        if (!Objects.equals(channel.getTeamId(), membership.getTeamId())) {
+            throw new BusinessLogicException("membership is not belong to this team");
+        }
+    }
+
+    private void validateMessageBelongsToChannel(Long channelId, Message message) {
+        if (message == null) {
+            throw new BusinessLogicException("Message does not exist");
+        }
+        // [FIX] Chặn IDOR dùng channelId team 2 nhưng truyền messageId team 1
+        if (!Objects.equals(channelId, message.getChannelId())) {
+            throw new BusinessLogicException("Message does not belong to this channel");
+        }
+    }
+
+    private void validateContentNotBlank(String content) {
+        // [FIX] Chặn content null/rỗng trước khi chạm MySQL NOT NULL -> trả 400 thay vì 500
+        if (content == null || content.isBlank()) {
+            throw new BusinessLogicException("Message content must not be null or blank");
         }
     }
 }

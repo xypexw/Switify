@@ -39,7 +39,12 @@ public class CreateTeamService {
     @Transactional
     public void createTeam(Long userId, String description, String name, String type) {
 
-        if (!userProvider.hasUser(userId)) {
+        // [FIX BUG 500] Chặn name null/rỗng để trả 400 thay vì lỗi SQL NOT NULL (500).
+        if (name == null || name.isBlank()) {
+            throw new BusinessLogicException("Team name must not be blank");
+        }
+
+        if (userId == null || !userProvider.hasUser(userId)) {
             throw new BusinessLogicException("User not exist");
         }
 

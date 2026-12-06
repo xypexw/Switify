@@ -29,6 +29,7 @@ public class UpdateChannelService {
     private final LocalEventDispatcher localEventDispatcher;
 
     private final String editedStatus = "EDITED";
+    private final String deletedStatus = "DELETED";
     private final String event_name = "UPDATE_CHANNEL";
 
     @Transactional
@@ -48,7 +49,16 @@ public class UpdateChannelService {
         if (channel == null) {
             throw new BusinessLogicException("Channel not found");
         }
+        // [FIX BUG 2 - Cross-team IDOR] Ràng buộc channel phải thuộc đúng teamId trên URL,
+        // tránh ADMIN Team 1 sửa nhầm channel Team 2 và bắn event sang topic Team 1.
+        if (!teamId.equals(channel.getTeamId())) {
+            throw new BusinessLogicException("Channel does not belong to this team");
+        }
 
+        // [FIX BUG 3 - Tombstone resurrection] Cấm sửa channel đã bị xóa mềm.
+        if (deletedStatus.equals(channel.getStatus())) {
+            throw new BusinessLogicException("Cannot update a deleted channel");
+        }
         if ("READER".equals(membership.getRole())) {
             throw new BusinessLogicException("Doesn't have permission to update channel");
         }

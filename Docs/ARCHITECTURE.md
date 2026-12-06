@@ -5,7 +5,7 @@
 - **Language & Framework:** Java 21, Spring Boot `3.5.6`, Gradle (`build.gradle`)
 - **Primary Database:** MySQL 8 (Spring Data JPA / Hibernate)
 - **Cache & Coordination:** Redis (Spring Data Redis + Commons Pool2 + Jackson Blackbird)
-- **Realtime Backplane:** RabbitMQ (Spring AMQP — Direct Exchange `the.direct.exchange`) + Spring WebSocket/STOMP (`SimpMessagingTemplate`)
+- **Realtime Backplane:** RabbitMQ (Spring AMQP — Direct Exchange `the.direct.exchange`) + hardened read-only STOMP over WebSocket (`WebSocketConfig`, `WsTicketHandshakeInterceptor`, `WebSocketBindingInterceptor`, `SimpMessagingTemplate`) -> [Docs/websocket](./websocket/README.md)
 - **Authentication & Hashing:** JJWT `0.11.5` (HS256), Argon2id (`Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8()` via BouncyCastle)
 - **Scheduling & Observability:** `@EnableScheduling` (`PeacockXtApplication`), Spring Actuator + Micrometer Prometheus, OpenAPI (`springdoc-openapi-starter-webmvc-ui:2.8.16`), SLF4J MDC (`MDCLogFilter`)
 

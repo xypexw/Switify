@@ -1,8 +1,8 @@
 # ADR-005: Server-Pub WebSocket Architecture & RabbitMQ Backplane
 
-- **Status:** Accepted *(WebSocket client/gateway layer scheduled for rewrite — see [websocket/README.md](../websocket/README.md))*
-- **Date:** 2026-11-28
-- **Components:** `configuration/RabbitMQDirectConfig.java`, `infrastructure/constants/WebsocketDestination.java`, `infrastructure/messagequeue/LocalEventDispatcher.java`, `infrastructure/messagequeue/DynamicBindingInstaller.java`, `infrastructure/messagequeue/DirectMessageListener.java`, `dto/event/InternalEvent.java`, `dto/event/SocketEvent.java`
+- **Status:** Accepted *(WebSocket handshake, GCRA rate limiting, and inbound pipeline implemented — see [websocket/README.md](../websocket/README.md))*
+- **Date:** 2026-12-02
+- **Components:** `configuration/RabbitMQDirectConfig.java`, `configuration/WebSocketConfig.java`, `controller/WsTicketController.java`, `filter/websocket/WsTicketHandshakeInterceptor.java`, `filter/websocket/WebSocketBindingInterceptor.java`, `filter/websocket/WebSocketSecurityService.java`, `infrastructure/constants/WebsocketDestination.java`, `infrastructure/messagequeue/LocalEventDispatcher.java`, `infrastructure/messagequeue/DynamicBindingInstaller.java`, `infrastructure/messagequeue/DirectMessageListener.java`, `dto/event/InternalEvent.java`, `dto/event/SocketEvent.java`
 
 ---
 
@@ -30,7 +30,7 @@ PeacockXTR runs horizontally across multiple stateless application nodes. Client
 
 | Enum Constant | Pattern (STOMP Destination & RabbitMQ Routing Key) | Domain Events Routed Here |
 | :--- | :--- | :--- |
-| `TEAM` | `/topic/team.%s` | `CREATE_TEAM`, `CREATE_CHANNEL`, `UPDATE_CHANNEL`, `DELETE_CHANNEL`, `CREATE_POST`, `UPDATE_POST`, `DELETE_POST`, `CREATE_EVENT`, `DELETE_EVENT`, `REGISTRATION_EVENT`, `CREATE_EMOJI`, `DELETE_EMOJI` |
+| `TEAM` | `/topic/team.%s` | `CREATE_TEAM`, `CREATE_CHANNEL`, `UPDATE_CHANNEL`, `DELETE_CHANNEL`, `CREATE_POST`, `UPDATE_POST`, `DELETE_POST`, `CREATE_EVENT`, `DELETE_EVENT`, `CREATE_EMOJI`, `DELETE_EMOJI` |
 | `CHANNEL` | `/topic/channel.%s` | `CREATE_MESSAGE`, `UPDATE_MESSAGE`, `DELETE_MESSAGE` |
 | `POST` | `/topic/post.%s` | `CREATE_COMMENT`, `UPDATE_COMMENT`, `DELETE_COMMENT` |
 | `PRIVATE_SESSION` | `/topic/session.%s` | `CREATE_PRIVATE_MESSAGE`, `UPDATE_PRIVATE_MESSAGE`, `DELETED_PRIVATE_MESSAGE` |
