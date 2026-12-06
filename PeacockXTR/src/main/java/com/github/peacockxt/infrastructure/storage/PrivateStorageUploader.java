@@ -1,5 +1,6 @@
 package com.github.peacockxt.infrastructure.storage;
 
+import com.github.peacockxt.dto.response.UploadPolicyResponse;
 import com.github.peacockxt.models.customexception.BusinessLogicException;
 import io.minio.GetPresignedObjectUrlArgs;
 import io.minio.MinioClient;
@@ -19,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 @Component
 @Slf4j
@@ -26,7 +28,6 @@ public class PrivateStorageUploader {
 
     private static final String CONTENT_TYPE_FIELD = "Content-Type";
     private static final String OBJECT_KEY_FIELD = "key";
-    private static final String UPLOAD_URL_FIELD = "uploadUrl";
     private static final String META_TYPE_FIELD = "x-amz-meta-type";
     private static final String META_TICKET_FIELD = "x-amz-meta-ticket";
 
@@ -36,6 +37,9 @@ public class PrivateStorageUploader {
     private static final long MIN_FILE_SIZE = 1L;
     private static final long MAX_FILE_SIZE = 50L * 1024 * 1024; // 50 MB
 
+    private static final Pattern MIME_TYPE_PATTERN =
+            Pattern.compile("^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$");
+
     private static final Set<String> BLOCKED_CONTENT_TYPES = Set.of(
             "text/html",
             "application/xhtml+xml",
@@ -44,7 +48,9 @@ public class PrivateStorageUploader {
             "text/javascript",
             "application/x-javascript",
             "text/ecmascript",
-            "application/ecmascript"
+            "application/ecmascript",
+            "application/xml", // [FIX BUG 1] Chặn XML có thể nhúng script qua XHTML namespace
+            "text/xml"
     );
 
     private final MinioClient minioClient;
@@ -89,17 +95,17 @@ public class PrivateStorageUploader {
     /**
      * Generates a locked PostPolicy formData payload for private attachments (max 50 MB).
      */
-    public Map<String, String> getUploadPolicy(String objectKey, String metaType, String ticketId, String contentType) {
+    public UploadPolicyResponse getUploadPolicy(String objectKey, String metaType, String ticketId, String contentType) {
         String normalizedContentType = validateAndNormalizeContentType(contentType);
         try {
             PostPolicy policy = buildUploadPolicy(objectKey, metaType, ticketId, normalizedContentType);
-            Map<String, String> formData = new LinkedHashMap<>(minioClient.getPresignedPostFormData(policy));
-            formData.put(OBJECT_KEY_FIELD, objectKey);
-            formData.put(CONTENT_TYPE_FIELD, normalizedContentType);
-            formData.put(META_TYPE_FIELD, metaType);
-            formData.put(META_TICKET_FIELD, ticketId);
-            formData.put(UPLOAD_URL_FIELD, normalizeBaseUrl(publicBaseUrl) + "/" + bucketName);
-            return formData;
+            Map<String, String> fields = new LinkedHashMap<>(minioClient.getPresignedPostFormData(policy));
+            fields.put(OBJECT_KEY_FIELD, objectKey);
+            fields.put(CONTENT_TYPE_FIELD, normalizedContentType);
+            fields.put(META_TYPE_FIELD, metaType);
+            fields.put(META_TICKET_FIELD, ticketId);
+            String uploadUrl = normalizeBaseUrl(publicBaseUrl) + "/" + bucketName;
+            return new UploadPolicyResponse(uploadUrl, fields);
         } catch (Exception exception) {
             throw new RuntimeException("Failed to generate private upload policy: " + exception.getMessage(), exception);
         }
@@ -110,11 +116,16 @@ public class PrivateStorageUploader {
             throw new BusinessLogicException("contentType is required");
         }
         String normalized = contentType.trim().toLowerCase(Locale.ROOT);
+        // [FIX BUG 1] Đổi > 0 thành >= 0 để ";text/html" bị cắt thành chuỗi rỗng "" và bị chặn ngay.
         int semicolonIdx = normalized.indexOf(';');
-        if (semicolonIdx > 0) {
+        if (semicolonIdx >= 0) {
             normalized = normalized.substring(0, semicolonIdx).trim();
         }
-        if (!normalized.contains("/") || BLOCKED_CONTENT_TYPES.contains(normalized)) {
+
+        // [FIX BUG 1] Bắt buộc đúng cú pháp MIME (type/subtype) và chặn luôn mọi biến thể +xml (trừ Office docx/xlsx không có +xml).
+        if (!MIME_TYPE_PATTERN.matcher(normalized).matches()
+                || BLOCKED_CONTENT_TYPES.contains(normalized)
+                || normalized.endsWith("+xml")) {
             throw new BusinessLogicException("Content-Type is invalid or blocked for security reasons: " + contentType);
         }
         return normalized;

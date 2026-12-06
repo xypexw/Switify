@@ -12,5 +12,5 @@ import java.time.Instant;
 public class SocketEvent<T> {
     private String eventType; // "CHAT_MESSAGE_SENT", "USER_TYPING"
     private Instant timestamp;
-    private T data;           // Payload cụ thể của event
+    private T data;           // Event-specific payload
 }

@@ -74,8 +74,7 @@ public class MessageController {
             @RequestHeader("X-Membership-Id") Long membershipId,
             @RequestBody EditMessageRequest request
     ) {
-        // Future: update editMessageService to check edit permissions if needed
-        editMessageService.editMessage(messageId, request.content(), channelId);
+        editMessageService.editMessage(messageId, request.content(), channelId, userId, membershipId);
         return ResponseEntity.ok().build();
     }
 
@@ -89,8 +88,7 @@ public class MessageController {
             @RequestHeader("X-User-Id") Long userId,
             @RequestHeader("X-Membership-Id") Long membershipId
     ) {
-        // Future: update deleteMessageService to check delete permissions if needed
-        deleteMessageService.deleteMessage(channelId, messageId);
+        deleteMessageService.deleteMessage(channelId, messageId, userId, membershipId);
         return ResponseEntity.ok().build();
     }
 }

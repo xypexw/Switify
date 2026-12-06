@@ -38,7 +38,6 @@ public enum RedisKey {
     // EVENT
     TEAM_EVENT_INDEX("peacockxt:team:%s:event_index", DataType.ZSET, Duration.ofDays(3)),
     EVENT_DATA("peacockxt:event:%s", DataType.VALUE, Duration.ofDays(7)),
-    EVENT_REGISTRATION_COUNT("peacockxt:event:%s:reg_count", DataType.VALUE, Duration.ofDays(7)),
 
     // POST & COMMENT
     TEAM_POST_INDEX("peacockxt:team:%s:post_index", DataType.ZSET, Duration.ofDays(3)),

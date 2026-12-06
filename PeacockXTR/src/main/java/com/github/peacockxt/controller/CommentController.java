@@ -95,11 +95,7 @@ public class CommentController {
             @RequestHeader("X-User-Id") Long userId,
             @RequestHeader("X-Membership-Id") Long membershipId
     ) {
-        deleteCommentService.deleteComment(
-                userId,
-                membershipId,
-                commentId
-        );
+        deleteCommentService.deleteComment(userId, membershipId, postId, commentId);
         return ResponseEntity.ok().build();
     }
 }

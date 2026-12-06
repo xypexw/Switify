@@ -6,6 +6,8 @@ import com.github.peacockxt.infrastructure.cache.models.CacheTeam;
 import com.github.peacockxt.models.Team;
 import com.github.peacockxt.models.customexception.BusinessLogicException;
 import com.github.peacockxt.repository.implementation.TeamRepository;
+import com.github.peacockxt.service.provider.MembershipProvider;
+import com.github.peacockxt.service.provider.UserProvider;
 import lombok.AllArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -17,11 +19,18 @@ import java.util.*;
 @AllArgsConstructor
 public class ReadTeamService {
     private static final int MAX_BULK_TEAMS = 100;
+    private static final String DELETED_STATUS = "DELETED";
 
     private final TeamRepository teamRepository;
     private final TeamChannelRedisDao teamChannelRedisDao;
+    private final UserProvider userProvider;
+    private final MembershipProvider membershipProvider;
 
-    public List<TeamResponse> getTeamForBulkAPI(List<Long> teamIds) {
+    public List<TeamResponse> getTeamForBulkAPI(Long userId, List<Long> teamIds) {
+        // [FIX IDOR - Auth] Bắt buộc định danh người gọi trước khi đọc bất kỳ team nào.
+        if (userId == null || !userProvider.hasUser(userId)) {
+            throw new BusinessLogicException("User authentication is required");
+        }
         if (teamIds == null || teamIds.isEmpty()) {
             return Collections.emptyList();
         }
@@ -29,7 +38,19 @@ public class ReadTeamService {
             throw new BusinessLogicException("Maximum " + MAX_BULK_TEAMS + " teamIds per request");
         }
 
-        List<Long> uniqueIds = new ArrayList<>(new LinkedHashSet<>(teamIds));
+        // [FIX IDOR - Scope] Chỉ giữ lại các teamId mà userId thực sự thuộc về.
+
+        List<Long> uniqueIds = new ArrayList<>();
+        // Lọc Duplicate và Null
+        for (Long id : new LinkedHashSet<>(teamIds)) {
+            if (id != null && membershipProvider.getMembershipByUserAndTeam(userId, id) != null) {
+                uniqueIds.add(id);
+            }
+        }
+        if (uniqueIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+
         List<CacheTeam> teamsInCache = teamChannelRedisDao.getAllTeamInfo(uniqueIds);
         Map<Long, CacheTeam> teamMap = new HashMap<>(uniqueIds.size());
         if (teamsInCache != null) {
@@ -51,6 +72,10 @@ public class ReadTeamService {
             List<Team> teamsFromDatabase = teamRepository.getTeamsByTeamIds(missingIds);
             List<CacheTeam> toCache = new ArrayList<>(teamsFromDatabase.size());
             for (Team entity : teamsFromDatabase) {
+                // [FIX CACHE POLLUTION] Tuyệt đối không ghi team đã DELETED vào Redis.
+                if (DELETED_STATUS.equals(entity.getStatus())) {
+                    continue;
+                }
                 CacheTeam cacheTeam = toCacheTeam(entity);
                 teamMap.put(cacheTeam.getTeamId(), cacheTeam);
                 toCache.add(cacheTeam);

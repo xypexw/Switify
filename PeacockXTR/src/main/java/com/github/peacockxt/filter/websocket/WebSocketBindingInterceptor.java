@@ -7,20 +7,34 @@ import org.jetbrains.annotations.NotNull;
 import org.springframework.context.event.EventListener;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.MessageChannel;
+import org.springframework.messaging.MessageDeliveryException;
+import org.springframework.messaging.simp.SimpMessageType;
 import org.springframework.messaging.simp.stomp.StompCommand;
 import org.springframework.messaging.simp.stomp.StompHeaderAccessor;
 import org.springframework.messaging.support.ChannelInterceptor;
 import org.springframework.messaging.support.MessageHeaderAccessor;
 import org.springframework.stereotype.Component;
-import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.messaging.SessionDisconnectEvent;
 
 import java.util.EnumSet;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
+/**
+ * Channel interceptor guarding inbound STOMP traffic on the read-only WebSocket pipeline.
+ *
+ * <ul>
+ *   <li><b>Command Whitelisting:</b> Allows only connection lifecycle frames; blocks {@code SEND}, {@code ACK}, transactions, etc.</li>
+ *   <li><b>Lock-Free GCRA Rate Limiting:</b> Enforces frame and heartbeat limits (1 frame/3s, max burst 6 frames) via an {@link AtomicLong}
+ *       stored in {@code sessionAttributes} — lock-free, Java 21 virtual-thread friendly, and automatically GC'd on disconnect.</li>
+ *   <li><b>Dynamic MQ Binding:</b> Verifies the subscription destination against the handshake ticket and binds/unbinds the RabbitMQ routing key.</li>
+ * </ul>
+ *
+ * <p>Any violation throws {@link MessageDeliveryException}, causing {@code StompSubProtocolHandler}
+ * to emit an {@code ERROR} frame and terminate the connection immediately.
+ */
 @Component
 @Slf4j
 @RequiredArgsConstructor
@@ -34,130 +48,143 @@ public class WebSocketBindingInterceptor implements ChannelInterceptor {
             StompCommand.DISCONNECT
     );
 
+    /** Baseline emission interval: average 1 frame per 3 seconds. */
+    private static final long FRAME_INTERVAL_MS = 3_000L;
+
+    /** Burst tolerance threshold: up to 6 consecutive frames (covers CONNECT + SUBSCRIBE + network jitter). */
+    private static final long MAX_BURST_MS = FRAME_INTERVAL_MS * 6;
+
     private final DynamicBindingInstaller dynamicBindingInstaller;
-    private final WebSocketSessionRegistry sessionRegistry;
+    private final ConcurrentHashMap<String, String> activeBindings = new ConcurrentHashMap<>();
 
-    private final ConcurrentHashMap<String, ConcurrentHashMap<String, String>> sessionSubscriptions =
-            new ConcurrentHashMap<>();
-
+    /**
+     * Filters and dispatches every inbound message before it enters {@code clientInboundChannel}.
+     *
+     * <ol>
+     *   <li>Allows {@code DISCONNECT} unconditionally so session cleanup runs safely.</li>
+     *   <li>Applies rate limiting to {@link SimpMessageType#HEARTBEAT} (including {@code \n} payloads normalized by {@code StompDecoder}).</li>
+     *   <li>Validates commands against {@link #ALLOWED_COMMANDS}, enforces rate limits, and triggers {@code SUBSCRIBE}/{@code UNSUBSCRIBE} hooks.</li>
+     * </ol>
+     *
+     * @throws MessageDeliveryException if a command is forbidden or exceeds the allowed rate threshold
+     */
     @Override
     public Message<?> preSend(@NotNull Message<?> message, @NotNull MessageChannel channel) {
         StompHeaderAccessor accessor = MessageHeaderAccessor.getAccessor(message, StompHeaderAccessor.class);
-        if (accessor == null || accessor.getCommand() == null) {
+        if (accessor == null) {
             return message;
         }
 
+        SimpMessageType messageType = accessor.getMessageType();
         StompCommand command = accessor.getCommand();
 
-        if (!ALLOWED_COMMANDS.contains(command)) {
-            handleDisallowedCommand(accessor, command);
-            return null; // Discard frame, do not forward to the Broker
+        // Always allow DISCONNECT (client-initiated or Spring internal) so resources can be cleaned up safely
+        if (messageType == SimpMessageType.DISCONNECT || command == StompCommand.DISCONNECT) {
+            return message;
         }
 
-        if (StompCommand.SUBSCRIBE.equals(command)) {
-            if (!handleSubscribe(accessor)) {
-                return null; // Discard frame, do not forward to the Broker
-            }
-        } else if (StompCommand.UNSUBSCRIBE.equals(command)) {
-            handleUnsubscribe(accessor);
+        // 1. Mitigate heartbeat floods (both text and binary "\n" frames map to SimpMessageType.HEARTBEAT via StompDecoder)
+        if (messageType == SimpMessageType.HEARTBEAT) {
+            enforceRateLimit(accessor);
+            return message;
+        }
+
+        // Ignore internal Spring messages that do not carry a STOMP command
+        if (command == null) {
+            return message;
+        }
+
+        // 2. Reject disallowed STOMP commands and rate-limit control frames
+        if (!ALLOWED_COMMANDS.contains(command)) {
+            log.warn("Disallowed STOMP command {} [session={}]", command, accessor.getSessionId());
+            throw new MessageDeliveryException("Read-only WebSocket: command not allowed");
+        }
+        enforceRateLimit(accessor);
+
+        switch (command) {
+            case SUBSCRIBE -> handleSubscribe(accessor);
+            case UNSUBSCRIBE -> unbind(accessor.getSessionId());
+            default -> {}
         }
         return message;
     }
 
-    private void handleDisallowedCommand(StompHeaderAccessor accessor, StompCommand command) {
-        String sessionId = accessor.getSessionId();
-        SessionContext context = extractContext(accessor);
+    /**
+     * Executes lock-free GCRA (Generic Cell Rate Algorithm) using a CAS loop on {@link AtomicLong}.
+     *
+     * <p>Maintains a sustained rate of 1 frame per {@code FRAME_INTERVAL_MS} while absorbing bursts up to 6 frames;
+     * exceeding the burst budget rejects the frame and closes the session.
+     *
+     * @throws MessageDeliveryException when an inbound frame or heartbeat flood is detected
+     */
+    private void enforceRateLimit(StompHeaderAccessor accessor) {
+        Map<String, Object> attrs = accessor.getSessionAttributes();
+        if (attrs == null || !(attrs.get(WsTicketHandshakeInterceptor.ATTR_RATE_LIMIT) instanceof AtomicLong nextAllowed)) {
+            return;
+        }
 
-        log.warn("Disallowed STOMP command {} in Server-Push Only mode [session={}, userId={}, destination={}]. Killing connection.",
-                command, sessionId, context != null ? context.getUserId() : "null", accessor.getDestination());
-
-        if (sessionId != null) {
-            sessionRegistry.killSession(sessionId, CloseStatus.POLICY_VIOLATION);
+        long now = System.currentTimeMillis();
+        while (true) {
+            long current = nextAllowed.get();
+            long updated = Math.max(now, current) + FRAME_INTERVAL_MS;
+            if (updated - now > MAX_BURST_MS) {
+                log.warn("Inbound frame/heartbeat flood detected [session={}]", accessor.getSessionId());
+                throw new MessageDeliveryException("Too many frames");
+            }
+            if (nextAllowed.compareAndSet(current, updated)) {
+                return;
+            }
         }
     }
 
     /**
-     * @return true if valid, false if violated (connection killed)
+     * Verifies {@code destination} against the handshake session metadata and installs a dynamic RabbitMQ binding.
+     *
+     * <p>Idempotent per {@code sessionId} and automatically rolls back the local tracking entry if broker binding fails.
+     *
+     * @throws MessageDeliveryException if {@code destination} is invalid or does not match the ticket's bound destination
      */
-    private boolean handleSubscribe(StompHeaderAccessor accessor) {
+    private void handleSubscribe(StompHeaderAccessor accessor) {
         String sessionId = accessor.getSessionId();
-        String subscriptionId = accessor.getSubscriptionId();
         String destination = accessor.getDestination();
-        SessionContext context = extractContext(accessor);
+        Map<String, Object> attrs = accessor.getSessionAttributes();
 
-        // Destination does not match the one assigned during handshake or missing info -> Kill connection immediately
-        if (sessionId == null || subscriptionId == null
-                || context == null || !Objects.equals(context.getDestination(), destination)) {
-            log.warn("Unauthorized SUBSCRIBE [session={}, userId={}, expected={}, actual={}]. Killing connection.",
-                    sessionId,
-                    context != null ? context.getUserId() : "null",
-                    context != null ? context.getDestination() : "null",
-                    destination);
-            if (sessionId != null) {
-                sessionRegistry.killSession(sessionId, CloseStatus.POLICY_VIOLATION);
-            }
-            return false;
+        String allowedDestination = attrs != null
+                ? (String) attrs.get(WsTicketHandshakeInterceptor.ATTR_DESTINATION)
+                : null;
+
+        if (sessionId == null || allowedDestination == null || !allowedDestination.equals(destination)) {
+            log.warn("Unauthorized SUBSCRIBE [session={}, expected={}, actual={}]",
+                    sessionId, allowedDestination, destination);
+            throw new MessageDeliveryException("Unauthorized destination");
         }
 
-        ConcurrentHashMap<String, String> subs =
-                sessionSubscriptions.computeIfAbsent(sessionId, k -> new ConcurrentHashMap<>());
-
-        if (subs.putIfAbsent(subscriptionId, destination) == null) {
+        if (activeBindings.putIfAbsent(sessionId, destination) == null) {
             try {
-                log.debug("Client [session={}, subId={}] subscribing to: {}", sessionId, subscriptionId, destination);
                 dynamicBindingInstaller.subscribeToRoutingKey(destination);
             } catch (Exception e) {
-                subs.remove(subscriptionId, destination);
+                activeBindings.remove(sessionId, destination);
                 throw e;
             }
         }
-        return true;
     }
 
-    private SessionContext extractContext(StompHeaderAccessor accessor) {
-        if (accessor.getUser() instanceof UserHandshakeHandler.StompPrincipal(SessionContext context)) {
-            return context;
-        }
-        Map<String, Object> attrs = accessor.getSessionAttributes();
-        if (attrs != null && attrs.get(WsTicketHandshakeInterceptor.SESSION_CONTEXT_ATTR) instanceof SessionContext ctx) {
-            return ctx;
-        }
-        return null;
-    }
-
-    private void handleUnsubscribe(StompHeaderAccessor accessor) {
-        String sessionId = accessor.getSessionId();
-        String subscriptionId = accessor.getSubscriptionId();
-
-        if (sessionId == null || subscriptionId == null) {
-            return;
-        }
-
-        ConcurrentHashMap<String, String> subs = sessionSubscriptions.get(sessionId);
-        if (subs != null) {
-            String destination = subs.remove(subscriptionId);
-            if (destination != null) {
-                log.debug("Client [session={}, subId={}] unsubscribing from: {}", sessionId, subscriptionId, destination);
-                dynamicBindingInstaller.unsubscribeFromRoutingKey(destination);
-            }
-        }
-    }
-
+    /**
+     * Listens for Spring WebSocket disconnect events to reclaim any active broker binding for the closed session.
+     */
     @EventListener
-    public void handleSessionDisconnect(SessionDisconnectEvent event) {
-        String sessionId = event.getSessionId();
-        ConcurrentHashMap<String, String> remainingSubs = sessionSubscriptions.remove(sessionId);
+    public void onDisconnect(SessionDisconnectEvent event) {
+        unbind(event.getSessionId());
+    }
 
-        if (remainingSubs != null && !remainingSubs.isEmpty()) {
-            log.debug("Client [session={}] disconnected. Cleaning up {} remaining subscriptions.",
-                    sessionId, remainingSubs.size());
-
-            for (String subId : remainingSubs.keySet()) {
-                String destination = remainingSubs.remove(subId);
-                if (destination != null) {
-                    dynamicBindingInstaller.unsubscribeFromRoutingKey(destination);
-                }
-            }
+    /**
+     * Removes the session mapping from {@link #activeBindings} and decrements the dynamic RabbitMQ routing-key binding.
+     */
+    private void unbind(String sessionId) {
+        if (sessionId == null) return;
+        String destination = activeBindings.remove(sessionId);
+        if (destination != null) {
+            dynamicBindingInstaller.unsubscribeFromRoutingKey(destination);
         }
     }
 }

@@ -20,7 +20,7 @@ public class IdempotencyInterceptor implements HandlerInterceptor {
     private final StringRedisTemplate redisTemplate;
 
     private static final String IDEMPOTENCY_HEADER = "X-Idempotency-Key";
-    private static final String USER_ID_HEADER = "X-User-Id"; // Thêm header UserId
+    private static final String USER_ID_HEADER = "X-User-Id"; // Authenticated user ID header
     private static final String REDIS_PREFIX = "IK::";
     private static final String STATUS_STARTED = "STARTED";
     private static final String REDIS_IK_ATTRIBUTE = "REDIS_IK_KEY";
@@ -53,9 +53,9 @@ public class IdempotencyInterceptor implements HandlerInterceptor {
 
         // unpack URL (URI) request
         String url = request.getRequestURI();
-
-        // Creating Redis Key with format: IK::[UserId]::[URL]::[IdempotencyKey]
-        String redisKey = REDIS_PREFIX + userId + "::" + url + "::" + idempotencyKey;
+        String method = request.getMethod();
+        // Creating Redis Key with format: IK::[UserId]::[METHOD]::[URL]::[IdempotencyKey]
+        String redisKey = REDIS_PREFIX + userId + "::" + method + "::" + url + "::" + idempotencyKey;
 
         Boolean isSet = redisTemplate.opsForValue().setIfAbsent(redisKey, STATUS_STARTED, KEY_TTL);
 

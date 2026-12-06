@@ -24,50 +24,53 @@ public class EventController {
     private final DeleteEventService deleteEventService;
 
     // 1. READ EVENTS LIST (GET)
-    // URL: GET /api/v1/teams/10/events?cursorId=5
     @GetMapping
     public ResponseEntity<List<EventResponse>> readEvents(
             @PathVariable Long teamId,
-            @RequestParam(required = false) Long cursorId
+            @RequestParam(required = false) Long cursorId,
+            // [FIX BUG 1] Bổ sung header định danh & membership (required = false để Service ném 400 sạch sẽ)
+            @RequestHeader(value = "X-User-Id", required = false) Long userId,
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId
     ) {
-        List<EventResponse> events = readEventService.readEvent(teamId, cursorId);
-
+        List<EventResponse> events = readEventService.readEvent(teamId, cursorId, userId, membershipId);
         return ResponseEntity.ok(events);
     }
 
     // 2. CREATE EVENT (POST)
-    // URL: POST /api/v1/teams/10/events
     @Idempotent
     @PostMapping
     public ResponseEntity<Void> createEvent(
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
             @PathVariable Long teamId,
-            @RequestHeader("X-User-Id") Long userId, // Acts as creatorId passed down from BFF
+            @RequestHeader(value = "X-User-Id", required = false) Long userId,
+            // [FIX BUG 3] Nhận thêm X-Membership-Id giống luồng Comment/Message để dùng cache MembershipProvider
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
             @RequestBody CreateEventRequest request
     ) {
         createEventService.createEvent(
                 request.title(),
                 request.content(),
                 userId,
+                membershipId,
                 request.startTime(),
                 request.endTime(),
                 teamId
         );
-        return ResponseEntity.status(HttpStatus.CREATED).build(); // 201 Created
+        return ResponseEntity.status(HttpStatus.CREATED).build();
     }
 
     // 3. DELETE EVENT (DELETE)
-    // URL: DELETE /api/v1/teams/10/events/99
     @Idempotent
     @DeleteMapping("/{eventId}")
     public ResponseEntity<Void> deleteEvent(
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
-            @PathVariable Long teamId,   // Extracted from URL
+            @PathVariable Long teamId,
             @PathVariable Long eventId,
-            // Future : Add this Header later to check if the user has permission to delete
-            @RequestHeader("X-User-Id") Long userId
+            @RequestHeader(value = "X-User-Id", required = false) Long userId,
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId
     ) {
-        deleteEventService.deleteEvent(teamId, eventId);
-        return ResponseEntity.ok().build(); // 200 OK
+        // [FIX BUG 6] Truyền userId và membershipId xuống thay vì bỏ lơ như trước
+        deleteEventService.deleteEvent(teamId, eventId, userId, membershipId);
+        return ResponseEntity.ok().build();
     }
 }

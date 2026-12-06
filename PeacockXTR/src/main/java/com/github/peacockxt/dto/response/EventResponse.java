@@ -20,5 +20,4 @@ public class EventResponse {
     private LocalDateTime endTime;
     private LocalDateTime createAt;
     private Long createBy;
-    private Integer numberAttend;
 }

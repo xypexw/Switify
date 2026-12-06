@@ -45,9 +45,6 @@ public class Event {
     @Column(name = "end_time")
     private LocalDateTime endTime;
 
-    @Column(name = "number_attend")
-    private Integer numberAttend;
-
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "team_id", nullable = false)
     private Team team;

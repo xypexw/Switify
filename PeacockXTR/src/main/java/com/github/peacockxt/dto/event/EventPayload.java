@@ -20,6 +20,5 @@ public class EventPayload {
     private LocalDateTime createAt;
     private LocalDateTime startTime;
     private LocalDateTime endTime;
-    private Integer numberAttend;
     private Long teamId;
 }

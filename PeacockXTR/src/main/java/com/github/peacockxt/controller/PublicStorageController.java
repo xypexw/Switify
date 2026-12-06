@@ -1,6 +1,7 @@
 package com.github.peacockxt.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.github.peacockxt.dto.response.UploadPolicyResponse;
 import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
 import com.github.peacockxt.infrastructure.constants.RedisKey;
 import com.github.peacockxt.infrastructure.storage.PublicStorageUploader;
@@ -56,7 +57,7 @@ public class PublicStorageController {
      * Upon successful upload to MinIO, the authenticated webhook commits the DB/Cache change.
      */
     @PostMapping("/upload-policy")
-    public ResponseEntity<Map<String, String>> getUploadPolicy(
+    public ResponseEntity<UploadPolicyResponse> getUploadPolicy(
             @RequestHeader("X-User-Id") Long userId,
             @RequestBody PublicUploadPolicyRequest request
     ) {
@@ -104,7 +105,7 @@ public class PublicStorageController {
         }
 
         // Sign PostPolicy before saving ticket so signing errors leave zero orphan tickets in Redis.
-        Map<String, String> policyData = storageUploader.getUploadPolicy(objectKey, normalizedType, ticketId, maxFileSize);
+        UploadPolicyResponse policyData = storageUploader.getUploadPolicy(objectKey, normalizedType, ticketId, maxFileSize);
 
         Map<String, Object> ticket = new LinkedHashMap<>();
         ticket.put("ticketId", ticketId);
@@ -115,7 +116,6 @@ public class PublicStorageController {
         ticket.put("teamId", teamId);
         ticket.put("emojiName", emojiName);
         ticket.put("contentType", PublicStorageUploader.ALLOWED_CONTENT_TYPE);
-
         saveUploadTicket(ticketId, ticket);
         return ResponseEntity.ok(policyData);
     }

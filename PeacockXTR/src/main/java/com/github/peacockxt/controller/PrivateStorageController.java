@@ -2,18 +2,14 @@ package com.github.peacockxt.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.peacockxt.dto.request.BatchDownloadRequest;
-import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
-import com.github.peacockxt.infrastructure.cache.models.CachePost;
-import com.github.peacockxt.infrastructure.cache.models.CachePrivateSession;
+import com.github.peacockxt.dto.response.UploadPolicyResponse;
+import com.github.peacockxt.infrastructure.cache.models.*;
 import com.github.peacockxt.infrastructure.constants.RedisKey;
 import com.github.peacockxt.infrastructure.storage.PrivateStorageUploader;
 import com.github.peacockxt.models.customexception.BusinessLogicException;
 import com.github.peacockxt.policy.CommentPolicy;
 import com.github.peacockxt.policy.MessagePolicy;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.PostProvider;
-import com.github.peacockxt.service.provider.PrivateSessionProvider;
-import com.github.peacockxt.service.provider.UserProvider;
+import com.github.peacockxt.service.provider.*;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpStatus;
@@ -54,10 +50,12 @@ public class PrivateStorageController {
     private final ObjectMapper objectMapper;
     private final MessagePolicy messagePolicy;
     private final CommentPolicy commentPolicy;
+    private final DirectMessageProvider directMessageProvider;
     private final MembershipProvider membershipProvider;
     private final PostProvider postProvider;
     private final PrivateSessionProvider privateSessionProvider;
     private final UserProvider userProvider;
+    private final CommentProvider commentProvider;
 
     public record PrivateUploadPolicyRequest(
             String type,
@@ -75,7 +73,7 @@ public class PrivateStorageController {
      * and returns a locked PostPolicy bound to the server-generated objectKey and ticketId.
      */
     @PostMapping("/upload-policy")
-    public ResponseEntity<Map<String, String>> getUploadPolicy(
+    public ResponseEntity<UploadPolicyResponse> getUploadPolicy(
             @RequestHeader("X-User-Id") Long userId,
             @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
             @RequestBody PrivateUploadPolicyRequest request
@@ -108,6 +106,13 @@ public class PrivateStorageController {
                 if (session == null || (!userId.equals(session.getConnectorId()) && !userId.equals(session.getReceiverId()))) {
                     throw new BusinessLogicException("User does not belong to this private session");
                 }
+                // [FIX BUG 3 - Chặn đường vòng upload file] Xác thực replyToId thuộc cùng session.
+                if (request.replyToId() != null) {
+                    CacheDirectMessage replyTarget = directMessageProvider.getMessage(request.replyToId());
+                    if (replyTarget == null || !request.sessionId().equals(replyTarget.getSessionId())) {
+                        throw new BusinessLogicException("Cannot reply to a message from another session");
+                    }
+                }
                 objectKey = "sessions/" + request.sessionId() + "/" + fileUuid + "_" + safeFileName;
             }
             case TYPE_COMMENT_FILE -> {
@@ -116,14 +121,19 @@ public class PrivateStorageController {
                 }
                 CacheMembership membership = membershipProvider.getMembership(membershipId);
                 CachePost post = postProvider.getPost(request.postId());
-                commentPolicy.validateCreateComment(userId, membership, post);
+                // [FIX BUG 2 - Chặn đường vòng upload file] Kiểm tra replyToId ngay khi cấp upload ticket.
+                CacheComment replyTarget = null;
+                if(request.replyToId() != null) {
+                    replyTarget = commentProvider.getComment(request.replyToId());
+                }
+                commentPolicy.validateCreateComment(userId, membership, post, request.replyToId(), replyTarget);
                 objectKey = "posts/" + request.postId() + "/" + fileUuid + "_" + safeFileName;
             }
             default -> throw new BusinessLogicException("Unsupported private upload type: " + request.type());
         }
 
         // Validate contentType before persisting the ticket so invalid MIME requests leave zero stale Redis state.
-        Map<String, String> policyData = storageUploader.getUploadPolicy(
+        UploadPolicyResponse policyData = storageUploader.getUploadPolicy(
                 objectKey, normalizedType, ticketId, request.contentType()
         );
 
@@ -140,7 +150,7 @@ public class PrivateStorageController {
         ticket.put("replyToId", request.replyToId());
         ticket.put("fileName", safeFileName);
         ticket.put("caption", request.caption());
-        ticket.put("contentType", policyData.get("Content-Type"));
+        ticket.put("contentType", policyData.fields().get("Content-Type"));
 
         saveUploadTicket(ticketId, ticket);
         return ResponseEntity.ok(policyData);
@@ -256,10 +266,18 @@ public class PrivateStorageController {
         if (lastSlash >= 0) {
             normalized = normalized.substring(lastSlash + 1);
         }
-        if (normalized.isBlank() || normalized.equals(".") || normalized.equals("..") || normalized.contains("..")) {
+        if (normalized.isBlank() || normalized.equals(".") || normalized.equals("..")) {
             throw new BusinessLogicException("Invalid fileName");
         }
-        String cleaned = normalized.replaceAll("[^A-Za-z0-9._-]", "_");
+
+        // [FIX BUG 2] Làm sạch ký tự lạ rồi gộp các dấu chấm liên tiếp (vd: "draft..final.pdf" -> "draft.final.pdf")
+        // để vừa chấp nhận tên file hợp lệ, vừa không vướng check objectName.contains("..") ở API download.
+        String cleaned = normalized.replaceAll("[^A-Za-z0-9._-]", "_")
+                .replaceAll("\\.{2,}", ".");
+
+        if (cleaned.isBlank() || cleaned.equals(".")) {
+            throw new BusinessLogicException("Invalid fileName");
+        }
         if (cleaned.length() > MAX_FILENAME_LENGTH) {
             cleaned = cleaned.substring(cleaned.length() - MAX_FILENAME_LENGTH);
         }

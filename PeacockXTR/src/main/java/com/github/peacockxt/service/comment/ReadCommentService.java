@@ -45,7 +45,7 @@ public class ReadCommentService {
         if (!replyIds.isEmpty()) {
             replyComment = commentMapConverter(getCommentInfo(replyIds));
         }
-        return commentResponseListBuilder(commentList, replyComment);
+        return commentResponseListBuilder(postId, commentList, replyComment);
     }
 
     private List<Long> getCommentIds(Long postId, Long cursorId) {
@@ -136,7 +136,8 @@ public class ReadCommentService {
         return commentMap;
     }
 
-    private List<CommentResponse> commentResponseListBuilder(List<CacheComment> comments,
+    private List<CommentResponse> commentResponseListBuilder(Long postId,
+                                                             List<CacheComment> comments,
                                                              Map<Long, CacheComment> replyMap) {
         List<CommentResponse> commentResponseList = new ArrayList<>();
         for (CacheComment comment : comments) {
@@ -145,16 +146,23 @@ public class ReadCommentService {
             response.setCommentId(comment.getCommentId().toString());
             response.setContent(comment.getContent());
             response.setStatus(comment.getStatus());
+
+            response.setCreatedAt(comment.getCreateAt());
+
             if (comment.getCreateBy() != null) {
                 response.setSenderId(comment.getCreateBy().toString());
             }
 
             if (comment.getReplyToId() != null && replyMap.containsKey(comment.getReplyToId())) {
                 CacheComment replyComment = replyMap.get(comment.getReplyToId());
-                response.setReplyToId(replyComment.getCommentId().toString());
-                response.setReplyContent(replyComment.getContent());
-                if (replyComment.getCreateBy() != null) {
-                    response.setReplierId(replyComment.getCreateBy().toString());
+                // [FIX BUG 2 - Defense-in-depth] Chốt chặn tầng đọc: chỉ trả về nội dung reply
+                // nếu comment gốc thuộc đúng postId này, tuyệt đối không leak dữ liệu post/team khác.
+                if (postId.equals(replyComment.getPostId())) {
+                    response.setReplyToId(replyComment.getCommentId().toString());
+                    response.setReplyContent(replyComment.getContent());
+                    if (replyComment.getCreateBy() != null) {
+                        response.setReplierId(replyComment.getCreateBy().toString());
+                    }
                 }
             }
             commentResponseList.add(response);

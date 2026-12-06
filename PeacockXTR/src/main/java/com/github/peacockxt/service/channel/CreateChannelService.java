@@ -27,6 +27,7 @@ import java.time.LocalDateTime;
 public class CreateChannelService {
 
     private static final String DEFAULT_STATUS = "DEFAULT";
+    private static final String READER_ROLE = "READER";
     private final String event_name = "CREATE_CHANNEL";
 
     private final TeamChannelRedisDao teamChannelRedisDao;
@@ -45,6 +46,11 @@ public class CreateChannelService {
         }
         if (!membership.getUserId().equals(userId) || !membership.getTeamId().equals(teamId)) {
             throw new BusinessLogicException("UserId or Team Id in Membership mismatch");
+        }
+
+        // [FIX BUG 1] Chặn role READER tạo channel mới.
+        if (READER_ROLE.equals(membership.getRole())) {
+            throw new BusinessLogicException("Doesn't have permission to create channel");
         }
 
         Channel channel = channelBuilder(name, description, userId, teamId);

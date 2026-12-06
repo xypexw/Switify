@@ -30,10 +30,11 @@ public class TeamController {
     // 1. READ TEAMS LIST VIA BULK API (GET)
     @GetMapping
     public ResponseEntity<List<TeamResponse>> getTeams(
+            @RequestHeader(value = "X-User-Id", required = false) Long userId,
             @RequestParam List<Long> teamIds
     ) {
         long startTime = System.currentTimeMillis();
-        List<TeamResponse> responses = readTeamService.getTeamForBulkAPI(teamIds);
+        List<TeamResponse> responses = readTeamService.getTeamForBulkAPI(userId, teamIds);
         log.debug("Read bulk teams completed in {} ms", (System.currentTimeMillis() - startTime));
         return ResponseEntity.ok(responses);
     }

@@ -5,6 +5,7 @@ import com.github.peacockxt.dto.event.InternalEvent;
 import com.github.peacockxt.dto.response.EmojiResponse;
 import com.github.peacockxt.infrastructure.cache.EmojiRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheCustomEmoji;
+import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.infrastructure.storage.PublicStorageUploader;
@@ -15,6 +16,7 @@ import com.github.peacockxt.repository.implementation.TeamRepository;
 import com.github.peacockxt.service.RedisRetryManager;
 import com.github.peacockxt.service.SnowflakeIdGenerator;
 import com.github.peacockxt.service.provider.MembershipProvider;
+import com.github.peacockxt.service.provider.TeamPermission;
 import com.github.peacockxt.service.provider.TeamProvider;
 import com.github.peacockxt.service.provider.UserProvider;
 import lombok.AllArgsConstructor;
@@ -43,6 +45,7 @@ public class EmojiService {
     private final RedisRetryManager redisRetryManager;
     private final SnowflakeIdGenerator snowflakeIdGenerator;
     private final PublicStorageUploader publicStorageUploader;
+    private final TeamPermission teamPermission;
     private final String DEFAULT_STATUS = "DEFAULT";
     private final String DELETED_STATUS = "DELETED";
     private final String CREATE_EVENT = "CREATE_EMOJI";
@@ -56,6 +59,11 @@ public class EmojiService {
         if (!userProvider.hasUser(userId)) {
             throw new BusinessLogicException("user does not exist");
         }
+
+        customEmojiRepository.findDeletedEmoji(teamId, name).ifPresent(deleted -> {
+            customEmojiRepository.delete(deleted);
+            customEmojiRepository.flush(); // Must flush to force Hibernate to run DELETE before INSERT
+        });
 
         CustomEmoji customEmoji = new CustomEmoji();
         customEmoji.setEmojiId(snowflakeIdGenerator.nextId());
@@ -86,10 +94,21 @@ public class EmojiService {
         if (!userProvider.hasUser(userId)) {
             throw new BusinessLogicException("user does not exist");
         }
+        CacheMembership membership = membershipProvider.getMembershipByUserAndTeam(userId, teamId);
+        if ( membership == null) {
+            throw new BusinessLogicException("User does not belong to this team");
+        }
+
+        if ("READER".equals(membership.getRole())){
+            throw new BusinessLogicException("User does not have permission to delete emojis");
+        }
+
         CustomEmoji customEmoji = customEmojiRepository.getCustomEmojiByTeamIdAndEmojiName(teamId, emojiName);
         if (customEmoji == null) {
             throw new BusinessLogicException("emoji does not exist");
         }
+
+
         String oldImageUrl = customEmoji.getImageUrl();
         customEmoji.setStatus(DELETED_STATUS);
         customEmojiRepository.save(customEmoji);

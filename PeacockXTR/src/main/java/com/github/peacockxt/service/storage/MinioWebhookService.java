@@ -3,6 +3,7 @@ package com.github.peacockxt.service.storage;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.github.peacockxt.infrastructure.constants.RedisKey;
+import java.time.Duration;
 import com.github.peacockxt.service.comment.CreateCommentService;
 import com.github.peacockxt.service.directmessage.CreateDirectMessageService;
 import com.github.peacockxt.service.message.CreateMessageService;
@@ -30,6 +31,7 @@ public class MinioWebhookService {
     private static final String TYPE_MESSAGE_FILE = "MESSAGE_FILE";
     private static final String TYPE_DM_FILE = "DM_FILE";
     private static final String TYPE_COMMENT_FILE = "COMMENT_FILE";
+    private static final Duration COMMITTED_TICKET_TTL = Duration.ofHours(24);
 
     private final MinioClient minioClient;
     private final StringRedisTemplate stringRedisTemplate;
@@ -77,7 +79,15 @@ public class MinioWebhookService {
             return;
         }
 
-        String objectKey = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
+        // [FIX BUG 2] Bắt IllegalArgumentException khi rawKey chứa percent-encoding lỗi (vd: "100%ZZ.pdf")
+        // để bỏ qua record lỗi nhẹ nhàng, không làm sập cả batch webhook với HTTP 500.
+        String objectKey;
+        try {
+            objectKey = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            log.warn("Malformed percent-encoding in MinIO object key [{}], skipping record: {}", rawKey, e.getMessage());
+            return;
+        }
         long fileSize = record.path("s3").path("object").path("size").asLong(0L);
         JsonNode userMetadata = record.path("s3").path("object").path("userMetadata");
 
@@ -93,9 +103,21 @@ public class MinioWebhookService {
             deleteObject(actualBucket, objectKey);
             return;
         }
+        String ticketKey = RedisKey.UPLOAD_TICKET.build(ticketId);
+        String committedKey = ticketKey + ":committed";
+        String actualObjectRef = actualBucket + "/" + objectKey;
 
         String ticketJson = stringRedisTemplate.opsForValue().getAndDelete(RedisKey.UPLOAD_TICKET.build(ticketId));
         if (ticketJson == null || ticketJson.isBlank()) {
+            // [FIX BUG 1 - Idempotent retry] Nếu ticket đã bị consume ở lần giao #1 và đúng object này
+            // đã được commit, bỏ qua webhook trùng lặp và tuyệt đối không xóa object hợp lệ khỏi MinIO.
+            String committedObjectRef = stringRedisTemplate.opsForValue().get(committedKey);
+            if (actualObjectRef.equals(committedObjectRef)) {
+                log.info("Ignoring duplicate MinIO webhook delivery for already-committed object [{}], ticketId=[{}]",
+                        actualObjectRef, ticketId);
+                return;
+            }
+
             log.warn("Invalid, expired, or replayed upload ticket [{}] for [{}/{}]. Removing object.", ticketId, actualBucket, objectKey);
             deleteObject(actualBucket, objectKey);
             return;
@@ -123,9 +145,14 @@ public class MinioWebhookService {
             return;
         }
 
+        // [FIX BUG 1] Ghi marker trước khi persist DB để chặn cả retry đến sớm lẫn retry đến sau khi commit.
+        stringRedisTemplate.opsForValue().set(committedKey, actualObjectRef, COMMITTED_TICKET_TTL);
+
         try {
             dispatchByType(expectedType, objectKey, fileSize, ticket);
         } catch (Exception e) {
+            // Nếu persist DB thất bại thì gỡ marker đi rồi xóa object bù trừ như cũ.
+            stringRedisTemplate.delete(committedKey);
             log.error("Domain persistence failed after MinIO upload [type={}, bucket={}, key={}]. Compensating by removing object.",
                     expectedType, actualBucket, objectKey, e);
             deleteObject(actualBucket, objectKey);

@@ -31,7 +31,7 @@ public class ReadChannelService {
 
     public List<ChannelResponse> readChannels(Long teamId, Long membershipId, Long userId, Long cursorId) {
         CacheTeam team = teamProvider.getTeam(teamId);
-        if (team == null) {
+        if (team == null || DELETE_STATUS.equals(team.getStatus())) {
             throw new BusinessLogicException("No team found");
         }
         CacheMembership membership = membershipProvider.getMembership(membershipId);
