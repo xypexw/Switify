@@ -14,7 +14,7 @@ When working on a task in PeacockXTR, read in this order to minimize context usa
 3. Read **only** the target domain's `Docs/modules/<domain>/README.md` before changing a feature flow.
 
 ### Scope Notes
-- **Object Storage & MinIO Webhook** is documented in [ADR-007](./adr/ADR-007-zero-trust-minio-upload-and-apisix-storage-proxy.md) and [modules/storage](./modules/storage/README.md).
+- **Object Storage & MinIO Webhook** is documented in [ADR-007](./adr/ADR-007-zero-trust-minio-upload-and-apisix-storage-proxy.md) and [modules/Storage](./modules/Storage/README.md).
 - **WebSocket Gateway & Server-Pub Backplane** is fully documented in [websocket/README.md](./websocket/README.md) and [ADR-005](./adr/ADR-005-server-pub-websocket-and-rabbitmq-backplane.md).
 
 ---
@@ -31,7 +31,7 @@ When working on a task in PeacockXTR, read in this order to minimize context usa
 | [ADR-004: Cold-Cache Poisoning & Tombstone vs. Soft-Delete](./adr/ADR-004-cold-cache-poisoning-and-tombstone-semantics.md) | Atomic Lua `ADD_IF_EXISTS_SCRIPT`, ZSET trimming + jittered TTL, chat Tombstones vs. catalog soft-deletes |
 | [ADR-005: Server-Pub WebSocket & RabbitMQ Backplane](./adr/ADR-005-server-pub-websocket-and-rabbitmq-backplane.md) | All-domain Server-Pub architecture over RabbitMQ Direct Exchange (`the.direct.exchange`) and per-node `AnonymousQueue` dynamic bindings |
 | [ADR-006: HTTP Idempotency & After-Commit Side Effects](./adr/ADR-006-http-idempotency-and-transactional-after-commit.md) | `@Idempotent` + `IdempotencyInterceptor`, `MDCLogFilter`, `TransactionSynchronization.afterCommit()` discipline |
-| [ADR-007: Zero-Trust MinIO Upload & APISIX Storage Proxy](./adr/ADR-007-zero-trust-minio-upload-and-apisix-storage-proxy.md) | Locked `PostPolicy`, Redis `UPLOAD_TICKET`, authenticated MinIO webhook commit, APISIX S3 V4 proxy |
+| [ADR-007: Zero-Trust MinIO Upload & APISIX Storage Proxy](./adr/ADR-007-zero-trust-minio-upload-and-apisix-storage-proxy.md) | Standard S3 `UploadPolicyResponse` (`{ uploadUrl, fields }`), Redis `UPLOAD_TICKET`, idempotent authenticated MinIO webhook commit, APISIX S3 V4 proxy |
 
 ---
 
@@ -40,7 +40,7 @@ When working on a task in PeacockXTR, read in this order to minimize context usa
 | Module | Base API Prefix | Primary Persistence | Primary Cache DAO | Realtime Pub | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **User & Auth** | `/api/auth` | `user` | `UserSessionRedisDao` | None | [modules/user](./modules/user/README.md) |
-| **Team** | `/api/v1/teams` | `team` | `TeamChannelRedisDao` | `TEAM` (create) | [modules/team](./modules/team/README.md) |
+| **Team** | `/api/v1/teams` | `team` | `TeamChannelRedisDao` | `TEAM` | [modules/team](./modules/team/README.md) |
 | **Membership & RBAC** | `/api/v1/teams/{teamId}/memberships`, `/api/v1/users/me/memberships` | `membership` | `MembershipRedisDao` | None | [modules/membership](./modules/membership/README.md) |
 | **Channel** | `/api/v1/teams/{teamId}/channels` | `channel` | `TeamChannelRedisDao` | `TEAM` | [modules/channel](./modules/channel/README.md) |
 | **Message** | `/api/v1/channels/{channelId}/messages` | `message` | `MessageRedisDao` | `CHANNEL` | [modules/message](./modules/message/README.md) |
@@ -50,5 +50,5 @@ When working on a task in PeacockXTR, read in this order to minimize context usa
 | **Comment** | `/api/v1/posts/{postId}/comments` | `comment` | `CommentRedisDao` | `POST` | [modules/comment](./modules/comment/README.md) |
 | **Event** | `/api/v1/teams/{teamId}/events` | `event` | `EventRedisDao` | `TEAM` | [modules/event](./modules/event/README.md) |
 | **Custom Emoji** | `/api/v1/teams/{teamId}/emojis` | `custom_emoji` | `EmojiRedisDao` | `TEAM` | [modules/emoji](./modules/emoji/README.md) |
-| **Object Storage & Webhook** | `/api/v1/public-storage`, `/api/v1/private-storage`, `/api/minio/webhook` | MinIO (`Silo`) + `UPLOAD_TICKET` | `Public/PrivateStorageUploader` | Delegates to target domain | [modules/storage](./modules/storage/README.md) |
+| **Object Storage & Webhook** | `/api/v1/public-storage`, `/api/v1/private-storage`, `/api/minio/webhook` | MinIO (`Silo`) + `UPLOAD_TICKET` | `Public/PrivateStorageUploader` | Delegates to target domain | [modules/Storage](./modules/Storage/README.md) |
 | **WebSocket** | `/ws`, `/ws-sockjs`, `/api/v1/ws-ticket` | `WS_TICKET` (30s Redis) | `WsTicketHandshakeInterceptor` + `WebSocketBindingInterceptor` | Server-Pub STOMP | [websocket](./websocket/README.md) |

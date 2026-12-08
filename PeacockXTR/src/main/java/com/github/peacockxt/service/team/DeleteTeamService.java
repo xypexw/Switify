@@ -35,7 +35,7 @@ public class DeleteTeamService {
     private final PostRedisDao postRedisDao;
     private final EventRedisDao eventRedisDao;
     private final EmojiRedisDao emojiRedisDao;
-    private final LocalEventDispatcher localEventDispatcher; // [FIX MISSING EVENT]
+    private final LocalEventDispatcher localEventDispatcher;
 
     private final String DELETED_TEAM = "DELETED";
     private final String event_name = "DELETE_TEAM";
@@ -45,7 +45,7 @@ public class DeleteTeamService {
         if (userId == null || !userProvider.hasUser(userId)) {
             throw new BusinessLogicException("User is not exist");
         }
-        // Fast-fail nếu header role gửi lên không hợp lệ (giữ nguyên message "Invalid role").
+        // Fast-fail if the role header is not OWNER or ADMIN
         if (!"OWNER".equals(role) && !"ADMIN".equals(role)) {
             throw new BusinessLogicException("Invalid role");
         }
@@ -55,8 +55,7 @@ public class DeleteTeamService {
         if (DELETED_TEAM.equals(team.getStatus())) {
             throw new BusinessLogicException("Team is already deleted");
         }
-        // [FIX SPOOFED HEADER BYPASS] Không tin header X-User-Role một chiều:
-        // tra membership thật trong DB/cache để xác nhận user thuộc team và thực sự là OWNER/ADMIN.
+        // Do not trust X-User-Role blindly: verify actual team membership and OWNER/ADMIN role via MembershipProvider
         CacheMembership membership = membershipProvider.getMembershipByUserAndTeam(userId, teamId);
         if (membership == null) {
             throw new BusinessLogicException("User does not belong to this team");

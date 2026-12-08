@@ -16,7 +16,7 @@ Mobile and web clients retry timed-out POST/PUT/DELETE requests (creating channe
 - Registered on `/api/**` in `WebMvcConfig`.
 - Activates **only** on controller handler methods annotated with `@Idempotent` (read endpoints are unaffected).
 - **Required Headers:** `X-Idempotency-Key` and `X-User-Id` (returns HTTP `400 Bad Request` if either is missing/blank).
-- **Redis Key Pattern:** `IK::{userId}::{requestURI}::{idempotencyKey}` stored in `StringRedisTemplate` with TTL `24 hours`.
+- **Redis Key Pattern:** `IK::{userId}::{method}::{requestURI}::{idempotencyKey}` stored in `StringRedisTemplate` with TTL `24 hours` (includes HTTP method so `POST`, `PUT`, and `DELETE` sharing the same URI and key never collide).
 - **State Machine:**
   1. `preHandle`: Atomically executes `SETNX` (`setIfAbsent`) with value `"STARTED"` and 24h TTL.
   2. If key already exists:

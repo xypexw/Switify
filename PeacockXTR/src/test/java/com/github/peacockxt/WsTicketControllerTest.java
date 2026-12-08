@@ -13,7 +13,6 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -101,23 +100,23 @@ class WsTicketControllerTest extends AbstractIntegrationTest {
     }
 
     /**
-     * [BUG REPRO] Demonstrates {@code WsTicketController} never validates user existence or positive IDs,
-     * issuing valid Redis tickets for non-existent and negative {@code X-User-Id} values.
+     * Verifies {@code POST /api/v1/ws-ticket} rejects non-existent, zero, and negative {@code X-User-Id} values
+     * with HTTP {@code 400 Bad Request}.
      *
-     * <p><b>Request / Input:</b> {@code POST /api/v1/ws-ticket} with {@code X-User-Id: 999999999999999}
-     * and {@code X-User-Id: -42}.</p>
-     * <p><b>Expected Output (Correct Spec):</b> HTTP {@code 400 Bad Request} rejecting unknown/invalid user IDs.</p>
-     * <p><b>Actual Output (BUG):</b> HTTP {@code 200 OK} returning valid tickets persisted in Redis.</p>
+     * <p><b>Request / Input:</b> {@code POST /api/v1/ws-ticket} with {@code X-User-Id} set to
+     * {@code 999999999999999}, {@code -42}, and {@code 0}.</p>
+     * <p><b>Expected Output:</b> All three requests return HTTP {@code 400 Bad Request} with
+     * {@code error = "BUSINESS_RULE_VIOLATION"} and {@code message = "User does not exist"}.</p>
      */
     @Test
-    void bug_issueTicket_nonExistentOrNegativeUserId_stillIssuesTicket() throws Exception {
-        String fakeUserTicket = issueTicket(SeedData.NON_EXISTENT_USER_ID);
-        String negativeUserTicket = issueTicket(-42L);
-
-        assertThat(stringRedisTemplate.opsForValue().get(RedisKey.WS_TICKET.build(fakeUserTicket)))
-                .isEqualTo(String.valueOf(SeedData.NON_EXISTENT_USER_ID));
-        assertThat(stringRedisTemplate.opsForValue().get(RedisKey.WS_TICKET.build(negativeUserTicket)))
-                .isEqualTo("-42");
+    void issueTicket_nonExistentOrNonPositiveUserId_returns400() throws Exception {
+        for (long invalidUserId : new long[]{SeedData.NON_EXISTENT_USER_ID, -42L, 0L}) {
+            mockMvc.perform(post("/api/v1/ws-ticket")
+                            .header("X-User-Id", invalidUserId))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                    .andExpect(jsonPath("$.message").value("User does not exist"));
+        }
     }
 
     /**
@@ -193,52 +192,70 @@ class WsTicketControllerTest extends AbstractIntegrationTest {
     }
 
     /**
-     * [BUG REPRO] Demonstrates {@code WebSocketSecurityService} does not check {@code status != 'DELETED'}
-     * on channels or posts, allowing team members to open WebSocket subscriptions to deleted resources.
+     * Verifies WebSocket handshakes targeting soft-deleted channels, posts, or teams
+     * are rejected with HTTP {@code 403 Forbidden} even for team members.
      *
-     * <p><b>Request / Input:</b> Issue tickets for Marcus (Team 1 member) and connect to deleted channel
-     * {@code 7650002000056} and deleted post {@code 7650004000056}.</p>
-     * <p><b>Expected Output (Correct Spec):</b> HTTP {@code 403 Forbidden} or {@code 404 Not Found}.</p>
-     * <p><b>Actual Output (BUG):</b> Both handshakes succeed ({@code 101 Switching Protocols}).</p>
+     * <p><b>Request / Input:</b> Issue tickets for Marcus (Team 1 member) and attempt WS handshakes against
+     * deleted channel {@code 7650002000056}, deleted post {@code 7650004000056}, and deleted team
+     * {@code 358999327437344768}.</p>
+     * <p><b>Expected Output:</b> All three handshakes are rejected with HTTP {@code 403 Forbidden}.</p>
      */
     @Test
-    void bug_wsHandshake_deletedChannelAndDeletedPost_stillAcceptedForMember() throws Exception {
+    void wsHandshake_deletedChannelPostOrTeam_rejectedWith403Forbidden() throws Exception {
         String tChannel = issueTicket(SeedData.USER_MARCUS_ADMIN);
-        WebSocket wsChannel = connectWebSocket(
-                "ticket=" + tChannel + "&destination=CHANNEL&targetId=" + SeedData.CHANNEL_T1_DELETED);
-        try {
-            assertThat(wsChannel.isOutputClosed()).isFalse();
-        } finally {
-            wsChannel.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
-        }
+        assertThat(expectHandshakeRejectionStatus(
+                "ticket=" + tChannel + "&destination=CHANNEL&targetId=" + SeedData.CHANNEL_T1_DELETED))
+                .isEqualTo(403);
 
         String tPost = issueTicket(SeedData.USER_MARCUS_ADMIN);
-        WebSocket wsPost = connectWebSocket(
-                "ticket=" + tPost + "&destination=POST&targetId=" + SeedData.POST_T1_DELETED);
-        try {
-            assertThat(wsPost.isOutputClosed()).isFalse();
-        } finally {
-            wsPost.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
-        }
+        assertThat(expectHandshakeRejectionStatus(
+                "ticket=" + tPost + "&destination=POST&targetId=" + SeedData.POST_T1_DELETED))
+                .isEqualTo(403);
+
+        String tTeam = issueTicket(SeedData.USER_MARCUS_ADMIN);
+        assertThat(expectHandshakeRejectionStatus(
+                "ticket=" + tTeam + "&destination=TEAM&targetId=" + SeedData.TEAM_DELETED_MASTER))
+                .isEqualTo(403);
     }
 
     /**
-     * [BUG REPRO] Demonstrates that combining unvalidated ticket issuance with unconditional
-     * {@code destination=USER} authorization allows a non-existent userId to establish a WebSocket session.
+     * Verifies {@code destination=USER} allows valid users while rejecting non-existent users
+     * at both ticket issuance ({@code 400}) and handshake defense-in-depth ({@code 403}).
      *
-     * <p><b>Request / Input:</b> Issue ticket for {@code X-User-Id: 999999999999999} and connect to
-     * {@code ws://localhost:{port}/ws?ticket={t}&destination=USER}.</p>
-     * <p><b>Expected Output (Correct Spec):</b> Rejected at ticket issuance or handshake.</p>
-     * <p><b>Actual Output (BUG):</b> Handshake succeeds ({@code 101 Switching Protocols}).</p>
+     * <p><b>Request / Input:</b>
+     * 1) Issue ticket for Marcus and connect to {@code ws://localhost:{port}/ws?ticket={t}&destination=USER};
+     * 2) Request {@code POST /api/v1/ws-ticket} with {@code X-User-Id: 999999999999999};
+     * 3) Seed a forged Redis ticket mapped to {@code 999999999999999} and attempt WS upgrade with {@code destination=USER}.</p>
+     * <p><b>Expected Output:</b>
+     * 1) Valid user upgrades cleanly ({@code 101 Switching Protocols});
+     * 2) Non-existent user ticket request returns HTTP {@code 400 Bad Request} ({@code BUSINESS_RULE_VIOLATION});
+     * 3) Forged Redis ticket handshake is rejected with HTTP {@code 403 Forbidden}.</p>
      */
     @Test
-    void bug_wsHandshake_nonExistentUserOnUserDestination_succeeds() throws Exception {
-        String ticket = issueTicket(SeedData.NON_EXISTENT_USER_ID);
-        WebSocket ws = connectWebSocket("ticket=" + ticket + "&destination=USER");
+    void wsHandshake_userDestination_allowsValidUserAndRejectsNonExistentUser() throws Exception {
+        // 1) Valid user still connects cleanly to destination=USER
+        String validTicket = issueTicket(SeedData.USER_MARCUS_ADMIN);
+        WebSocket ws = connectWebSocket("ticket=" + validTicket + "&destination=USER");
         try {
             assertThat(ws.isOutputClosed()).isFalse();
         } finally {
             ws.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
         }
+
+        // 2) Non-existent user blocked at ticket issuance
+        mockMvc.perform(post("/api/v1/ws-ticket")
+                        .header("X-User-Id", SeedData.NON_EXISTENT_USER_ID))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+
+        // 3) Defense-in-depth: even if a stale/forged Redis ticket exists for a non-existent user, handshake rejects 403
+        String forgedTicket = UUID.randomUUID().toString();
+        stringRedisTemplate.opsForValue().set(
+                RedisKey.WS_TICKET.build(forgedTicket),
+                String.valueOf(SeedData.NON_EXISTENT_USER_ID),
+                RedisKey.WS_TICKET.getTtl()
+        );
+        assertThat(expectHandshakeRejectionStatus("ticket=" + forgedTicket + "&destination=USER"))
+                .isEqualTo(403);
     }
 }

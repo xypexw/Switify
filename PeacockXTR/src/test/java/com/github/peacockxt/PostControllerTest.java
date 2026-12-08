@@ -26,13 +26,14 @@ class PostControllerTest extends AbstractIntegrationTest {
 
     /**
      * Verifies cursor-paginated listing of Team 1's 46 active seeded posts (48 total minus 2 DELETED)
-     * in descending order.
+     * in descending order with ISO string timestamps.
      *
      * <p><b>Request / Input:</b>
      * 1) {@code GET /api/v1/teams/7650000000001/posts} with Marcus's Team 1 headers;
      * 2) {@code GET /api/v1/teams/7650000000001/posts?cursorPostId={lastPostId}}.</p>
      * <p><b>Expected Output:</b> Page 1 returns {@code 200 OK} with 40 active posts (descending,
-     * {@code postId} as String, deleted posts excluded); Page 2 returns the remaining 6 active posts.</p>
+     * {@code postId} as String, {@code createAt} as ISO-8601 String, deleted posts excluded);
+     * Page 2 returns the remaining 6 active posts.</p>
      */
     @Test
     void getPosts_team1_paginates40Then6DescendingAndExcludesDeleted() throws Exception {
@@ -42,7 +43,7 @@ class PostControllerTest extends AbstractIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(40)))
                 .andExpect(jsonPath("$[0].postId").isString())
-                .andExpect(jsonPath("$[0].createAt").isArray())
+                .andExpect(jsonPath("$[0].createAt").isString())
                 .andReturn();
 
         var p1Arr = objectMapper.readTree(page1.getResponse().getContentAsString());
@@ -173,19 +174,19 @@ class PostControllerTest extends AbstractIntegrationTest {
     }
 
     /**
-     * [BUG REPRO] Demonstrates critical membership & READER bypass in {@code PostPolicy.validateCanCreatePost}:
-     * passing a non-existent {@code X-Membership-Id} causes {@code isReader} to return {@code false},
-     * allowing both non-members and {@code READER} users to post in any team.
+     * Verifies fake or foreign-team {@code X-Membership-Id} cannot bypass team membership
+     * or {@code READER} permission checks on post creation.
      *
      * <p><b>Request / Input:</b>
-     * 1) Michael (Team 2 only, NOT in Team 1) calling {@code POST /api/v1/teams/7650000000001/posts}
-     * with fake {@code X-Membership-Id: 999999999999997};
-     * 2) Maya ({@code READER}) calling the same endpoint with fake {@code X-Membership-Id: 999999999999997}.</p>
-     * <p><b>Expected Output (Correct Spec):</b> HTTP {@code 400/403} rejecting invalid membership.</p>
-     * <p><b>Actual Output (BUG):</b> Both succeed with HTTP {@code 201 Created}.</p>
+     * 1) Michael (Team 2 only) calling {@code POST /api/v1/teams/7650000000001/posts} with fake membership ID;
+     * 2) Maya ({@code READER}) calling the same endpoint with fake membership ID;
+     * 3) Michael calling the same endpoint with his real Team 2 membership ID.</p>
+     * <p><b>Expected Output:</b> All three requests return HTTP {@code 400 Bad Request} with
+     * {@code error = "BUSINESS_RULE_VIOLATION"}; none of the posts are persisted in MySQL.</p>
      */
     @Test
-    void bug_createPost_fakeMembershipId_bypassesTeamMembershipAndReaderCheck() throws Exception {
+    void createPost_fakeOrForeignMembershipId_returns400AndDoesNotPersist() throws Exception {
+        // 1) Non-member with fake membership ID
         mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MICHAEL_LEADER_T2)
@@ -193,10 +194,12 @@ class PostControllerTest extends AbstractIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "title", "Non-Member Spoofed Post",
-                                "description", "Bypassed policy"
+                                "description", "Should be rejected"
                         ))))
-                .andExpect(status().isCreated());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
 
+        // 2) READER with fake membership ID
         mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MAYA_READER)
@@ -204,29 +207,58 @@ class PostControllerTest extends AbstractIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "title", "Reader Spoofed Post",
-                                "description", "Bypassed READER check"
+                                "description", "Should be rejected"
                         ))))
-                .andExpect(status().isCreated());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+
+        // 3) Team 2 member passing real Team 2 membership against Team 1 URL
+        mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
+                        .header("X-Idempotency-Key", newIdempotencyKey())
+                        .header("X-User-Id", SeedData.USER_MICHAEL_LEADER_T2)
+                        .header("X-Membership-Id", SeedData.MBS_MICHAEL_TEAM2_LEADER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "title", "Cross-Team Post",
+                                "description", "Should be rejected"
+                        ))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+
+        Integer count = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM `post` WHERE title IN ('Non-Member Spoofed Post', 'Reader Spoofed Post', 'Cross-Team Post')",
+                Integer.class);
+        assertThat(count).isZero();
     }
 
     /**
-     * [BUG REPRO] Demonstrates missing validation on {@code CreatePostRequest.title}:
-     * {@code title: null} hits MySQL {@code NOT NULL} constraint returning HTTP 500 instead of 400.
+     * Verifies null or blank {@code title} returns HTTP 400 instead of HTTP 500 DB constraint error.
      *
-     * <p><b>Request / Input:</b> {@code POST /api/v1/teams/7650000000001/posts} with {@code {"title":null,"description":"d"}}.</p>
-     * <p><b>Expected Output (Correct Spec):</b> HTTP {@code 400 Bad Request}.</p>
-     * <p><b>Actual Output (BUG):</b> HTTP {@code 500 Internal Server Error}.</p>
+     * <p><b>Request / Input:</b>
+     * 1) {@code POST /api/v1/teams/7650000000001/posts} with {@code {"title":null,"description":"desc"}};
+     * 2) {@code POST /api/v1/teams/7650000000001/posts} with {@code {"title":"   ","description":"desc"}}.</p>
+     * <p><b>Expected Output:</b> Both requests return HTTP {@code 400 Bad Request} with
+     * {@code error = "BUSINESS_RULE_VIOLATION"}.</p>
      */
     @Test
-    void bug_createPost_nullTitle_returns500DataIntegrityViolation() throws Exception {
+    void createPost_nullOrBlankTitle_returns400() throws Exception {
         mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
                         .header("X-Membership-Id", SeedData.MBS_SARAH_TEAM1_LEADER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"title\":null,\"description\":\"desc\"}"))
-                .andExpect(status().isInternalServerError())
-                .andExpect(jsonPath("$.error").value("INTERNAL_SERVER_ERROR"));
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+
+        mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
+                        .header("X-Idempotency-Key", newIdempotencyKey())
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
+                        .header("X-Membership-Id", SeedData.MBS_SARAH_TEAM1_LEADER)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"title\":\"   \",\"description\":\"desc\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
     }
 
     /**
@@ -288,17 +320,15 @@ class PostControllerTest extends AbstractIntegrationTest {
     }
 
     /**
-     * [BUG REPRO] Demonstrates {@code PUT} on a deleted post resurrects it to {@code UPDATED} in DB
-     * (readable via {@code GET /{postId}}) while leaving it missing from the warm Redis {@code TEAM_POST_INDEX} ZSET.
+     * Verifies {@code PUT} on a soft-deleted post is rejected with HTTP 400 and does not resurrect it.
      *
-     * <p><b>Request / Input:</b> Warm Team 1 ZSET -> delete {@code POST_T1_BY_JAMES} as James ->
-     * {@code PUT /api/v1/teams/7650000000001/posts/7650004000002} as James.</p>
-     * <p><b>Expected Output (Correct Spec):</b> HTTP {@code 400 Bad Request} rejecting edits on deleted posts.</p>
-     * <p><b>Actual Output (BUG):</b> HTTP {@code 200 OK}; {@code GET /{postId}} returns {@code 200 OK}
-     * ({@code status="UPDATED"}), yet {@code TEAM_POST_INDEX} ZSET does not contain the post ID (DB vs cache desync).</p>
+     * <p><b>Request / Input:</b> Warm Team 1 ZSET -> soft-delete {@code POST_T1_BY_JAMES} as James ->
+     * send {@code PUT /api/v1/teams/7650000000001/posts/7650004000002} as James.</p>
+     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
+     * and {@code message = "Cannot update a deleted post"}; DB {@code status} remains {@code DELETED}.</p>
      */
     @Test
-    void bug_updatePost_deletedPost_resurrectsInDbWhileMissingFromWarmZset() throws Exception {
+    void updatePost_deletedPost_returns400AndRemainsDeleted() throws Exception {
         mockMvc.perform(get("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-User-Id", SeedData.USER_JAMES_MEMBER_T1)
                         .header("X-Membership-Id", SeedData.MBS_JAMES_TEAM1_MEMBER))
@@ -319,20 +349,15 @@ class PostControllerTest extends AbstractIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "title", "Resurrected Post",
-                                "description", "Back in DB, absent from ZSET"
+                                "description", "Should be rejected"
                         ))))
-                .andExpect(status().isOk());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(jsonPath("$.message").value("Cannot update a deleted post"));
 
-        mockMvc.perform(get("/api/v1/teams/{teamId}/posts/{postId}",
-                        SeedData.TEAM_PHOENIX_DEV, SeedData.POST_T1_BY_JAMES)
-                        .header("X-User-Id", SeedData.USER_JAMES_MEMBER_T1)
-                        .header("X-Membership-Id", SeedData.MBS_JAMES_TEAM1_MEMBER))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("UPDATED"));
-
-        assertThat(stringRedisTemplate.opsForZSet().score(
-                RedisKey.TEAM_POST_INDEX.build(SeedData.TEAM_PHOENIX_DEV),
-                String.format("%019d", SeedData.POST_T1_BY_JAMES))).isNull();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT status FROM `post` WHERE post_id = ?", String.class, SeedData.POST_T1_BY_JAMES))
+                .isEqualTo("DELETED");
     }
 
     /**
@@ -390,17 +415,17 @@ class PostControllerTest extends AbstractIntegrationTest {
     }
 
     /**
-     * [BUG REPRO] Demonstrates critical cross-team Admin DELETE IDOR + ZSET corruption in {@code DeletePostService}:
-     * Team 1 ADMIN deletes Team 2's post via Team 1's URL, leaving Team 2's ZSET polluted with the deleted post ID.
+     * Verifies cross-team Admin DELETE IDOR is blocked: Team 1 ADMIN cannot delete Team 2's post
+     * via Team 1's URL, keeping DB and Team 2's Redis ZSET intact.
      *
      * <p><b>Request / Input:</b> Warm Team 2 post ZSET, then send
      * {@code DELETE /api/v1/teams/7650000000001/posts/7650004000006} (Team 2 post) with Marcus's Team 1 ADMIN membership.</p>
-     * <p><b>Expected Output (Correct Spec):</b> HTTP {@code 400/403} rejecting cross-team post deletion.</p>
-     * <p><b>Actual Output (BUG):</b> HTTP {@code 200 OK}; Team 2's post is soft-deleted in DB while its ID remains
-     * inside Team 2's Redis {@code TEAM_POST_INDEX} ZSET.</p>
+     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
+     * and {@code message = "Post does not belong to this team"}; Team 2's post remains active in DB
+     * and present in Team 2's Redis {@code TEAM_POST_INDEX} ZSET.</p>
      */
     @Test
-    void bug_deletePost_crossTeamAdminIdor_deletesForeignPostAndLeavesStaleZset() throws Exception {
+    void deletePost_crossTeamAdminIdor_returns400AndPreservesForeignPostAndZset() throws Exception {
         mockMvc.perform(get("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_SALES)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM2_ADMIN))
@@ -411,11 +436,13 @@ class PostControllerTest extends AbstractIntegrationTest {
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM1_ADMIN))
-                .andExpect(status().isOk());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(jsonPath("$.message").value("Post does not belong to this team"));
 
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM `post` WHERE post_id = ?", String.class, SeedData.POST_T2_SALES))
-                .isEqualTo("DELETED");
+                .isNotEqualTo("DELETED");
         assertThat(stringRedisTemplate.opsForZSet().score(
                 RedisKey.TEAM_POST_INDEX.build(SeedData.TEAM_PHOENIX_SALES),
                 String.format("%019d", SeedData.POST_T2_SALES))).isNotNull();

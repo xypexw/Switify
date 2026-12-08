@@ -48,7 +48,7 @@ public class CreateChannelService {
             throw new BusinessLogicException("UserId or Team Id in Membership mismatch");
         }
 
-        // [FIX BUG 1] Chặn role READER tạo channel mới.
+        // Block READER role from creating channels
         if (READER_ROLE.equals(membership.getRole())) {
             throw new BusinessLogicException("Doesn't have permission to create channel");
         }

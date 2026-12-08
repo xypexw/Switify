@@ -79,8 +79,7 @@ public class MinioWebhookService {
             return;
         }
 
-        // [FIX BUG 2] Bắt IllegalArgumentException khi rawKey chứa percent-encoding lỗi (vd: "100%ZZ.pdf")
-        // để bỏ qua record lỗi nhẹ nhàng, không làm sập cả batch webhook với HTTP 500.
+        // Catch malformed percent-encoding (e.g., "100%ZZ.pdf") and skip the record safely instead of returning HTTP 500
         String objectKey;
         try {
             objectKey = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
@@ -109,8 +108,8 @@ public class MinioWebhookService {
 
         String ticketJson = stringRedisTemplate.opsForValue().getAndDelete(RedisKey.UPLOAD_TICKET.build(ticketId));
         if (ticketJson == null || ticketJson.isBlank()) {
-            // [FIX BUG 1 - Idempotent retry] Nếu ticket đã bị consume ở lần giao #1 và đúng object này
-            // đã được commit, bỏ qua webhook trùng lặp và tuyệt đối không xóa object hợp lệ khỏi MinIO.
+            // Idempotent retry guard: if the ticket was already consumed on delivery #1 and this exact
+            // object was committed, ignore the duplicate webhook and never delete the valid MinIO object.
             String committedObjectRef = stringRedisTemplate.opsForValue().get(committedKey);
             if (actualObjectRef.equals(committedObjectRef)) {
                 log.info("Ignoring duplicate MinIO webhook delivery for already-committed object [{}], ticketId=[{}]",
@@ -145,13 +144,13 @@ public class MinioWebhookService {
             return;
         }
 
-        // [FIX BUG 1] Ghi marker trước khi persist DB để chặn cả retry đến sớm lẫn retry đến sau khi commit.
+        // Record committed marker before DB persistence to guard against both early and post-commit retries
         stringRedisTemplate.opsForValue().set(committedKey, actualObjectRef, COMMITTED_TICKET_TTL);
 
         try {
             dispatchByType(expectedType, objectKey, fileSize, ticket);
         } catch (Exception e) {
-            // Nếu persist DB thất bại thì gỡ marker đi rồi xóa object bù trừ như cũ.
+            // Roll back committed marker on persistence failure before compensating object deletion
             stringRedisTemplate.delete(committedKey);
             log.error("Domain persistence failed after MinIO upload [type={}, bucket={}, key={}]. Compensating by removing object.",
                     expectedType, actualBucket, objectKey, e);

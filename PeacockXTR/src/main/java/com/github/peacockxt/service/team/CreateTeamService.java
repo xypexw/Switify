@@ -39,7 +39,7 @@ public class CreateTeamService {
     @Transactional
     public void createTeam(Long userId, String description, String name, String type) {
 
-        // [FIX BUG 500] Chặn name null/rỗng để trả 400 thay vì lỗi SQL NOT NULL (500).
+        // Reject null or blank team name early to return HTTP 400 instead of hitting a SQL NOT NULL error (500)
         if (name == null || name.isBlank()) {
             throw new BusinessLogicException("Team name must not be blank");
         }

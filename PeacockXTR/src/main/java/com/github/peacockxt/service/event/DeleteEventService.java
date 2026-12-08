@@ -33,20 +33,20 @@ public class DeleteEventService {
     private final EventRepository eventRepository;
     private final EventRedisDao eventRedisDao;
     private final TeamProvider teamProvider;
-    private final UserProvider userProvider;             // [FIX BUG 6]
-    private final MembershipProvider membershipProvider; // [FIX BUG 6]
-    private final TeamPermission teamPermission;         // [FIX BUG 6]
+    private final UserProvider userProvider;
+    private final MembershipProvider membershipProvider;
+    private final TeamPermission teamPermission;
 
     @Transactional
     public void deleteEvent(Long teamId, Long eventId, Long userId, Long membershipId) {
 
-        // [FIX BUG 2] Kiểm tra team tồn tại và chưa bị xóa mềm.
+        // Verify the target team exists and has not been soft-deleted
         CacheTeam team = teamProvider.getTeam(teamId);
         if (team == null || STATUS_DELETED.equals(team.getStatus())) {
             throw new BusinessLogicException("Team does not exist");
         }
 
-        // [FIX BUG 6 - Auth & Membership] Chặn user ảo / người ngoài team / READER.
+        // Auth & membership guard: reject unknown users, outsiders, and READER role
         if (userId == null || !userProvider.hasUser(userId)) {
             throw new BusinessLogicException("User does not exist");
         }
@@ -67,18 +67,18 @@ public class DeleteEventService {
             throw new BusinessLogicException("User does not have permission to delete event");
         }
 
-        // Kiểm tra event tồn tại và thuộc đúng teamId trên URL.
+        // Verify the event exists and belongs to the URL path teamId
         Event event = eventRepository.findById(eventId).orElse(null);
         if (event == null || !teamId.equals(event.getTeamId())) {
             throw new BusinessLogicException("Event does not exist");
         }
 
-        // [FIX BUG 6 - Double-delete] Chặn xóa lặp event đã DELETED (không bắn trùng DELETE_EVENT).
+        // Prevent double-deletion and redundant DELETE_EVENT broadcasts
         if (STATUS_DELETED.equals(event.getStatus())) {
             throw new BusinessLogicException("Event is already deleted");
         }
 
-        // [FIX BUG 6 - Ownership/Role] Chỉ người tạo event hoặc Team Admin mới được xóa.
+        // Only the event creator or a Team Admin may delete the event
         boolean isCreator = userId.equals(event.getCreateBy());
         boolean isAdmin = teamPermission.isTeamAdmin(membershipId, userId);
         if (!isCreator && !isAdmin) {

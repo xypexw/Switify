@@ -35,7 +35,7 @@ public class UpdateDirectMessageService {
     @Transactional
     public void updatedDirectMessage(Long directMessageId, Long privateSessionId,
                                      Long currentUserId, String content) {
-        // [FIX BUG 6 - mở rộng cho PUT] Không cho sửa nội dung thành null/blank.
+        // Reject null or blank content on edit
         if (content == null || content.isBlank()) {
             throw new BusinessLogicException("Message content must not be blank");
         }
@@ -56,17 +56,17 @@ public class UpdateDirectMessageService {
             throw new BusinessLogicException("message not found");
         }
 
-        // [FIX BUG 4 - Cross-session IDOR] Tin nhắn phải thuộc đúng sessionId trên URL path.
+        // Cross-session IDOR guard: ensure the message belongs to the URL path sessionId
         if (!privateSessionId.equals(message.getSessionId())) {
             throw new BusinessLogicException("Message does not belong to this session");
         }
 
-        // [FIX BUG 4 - Ownership] Chỉ người gửi ban đầu mới được sửa tin nhắn của mình (đối phương không được sửa).
+        // Ownership guard: only the original sender can edit their direct message
         if (!currentUserId.equals(message.getSenderId())) {
             throw new BusinessLogicException("Only the sender can edit this message");
         }
 
-        // [FIX BUG 5 - Tombstone resurrection] Cấm sửa tin nhắn đã bị xóa mềm.
+        // Prevent tombstone resurrection on soft-deleted messages
         if (DELETED_STATUS.equals(message.getStatus())) {
             throw new BusinessLogicException("Cannot edit a deleted message");
         }

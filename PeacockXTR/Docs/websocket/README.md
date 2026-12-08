@@ -8,10 +8,10 @@
 
 | Layer | Class / File | Responsibility |
 | :--- | :--- | :--- |
-| Ticket Controller | `controller/WsTicketController.java` | Issues short-lived single-use tickets (`POST /api/v1/ws-ticket`, 30s TTL in Redis) |
+| Ticket Controller | `controller/WsTicketController.java` | Validates active `X-User-Id` (`> 0` & exists in `UserProvider`) and issues short-lived single-use tickets (`POST /api/v1/ws-ticket`, 30s TTL in Redis) |
 | Configuration | `configuration/WebSocketConfig.java` | Registers `/ws` & `/ws-sockjs`, in-memory broker (`/topic`, `/queue`), 15s heartbeats, transport limits, inbound interceptor |
 | Handshake Gatekeeper | `filter/websocket/WsTicketHandshakeInterceptor.java` | Fail-fast query check, atomic `GETDEL` ticket consumption, resource authorization, session attribute seeding |
-| Security Service | `filter/websocket/WebSocketSecurityService.java` | Cached team/channel/post/private-session membership & participant checks via `service/provider/*` |
+| Security Service | `filter/websocket/WebSocketSecurityService.java` | Cached user existence, soft-delete rejection (`!= "DELETED"`), and team/channel/post/private-session authorization via `service/provider/*` |
 | Inbound Interceptor | `filter/websocket/WebSocketBindingInterceptor.java` | Command whitelist (`CONNECT`, `STOMP`, `SUBSCRIBE`, `UNSUBSCRIBE`, `DISCONNECT`), lock-free CAS GCRA rate limiter, dynamic MQ bind/unbind & disconnect cleanup |
 | MQ Backplane | `configuration/RabbitMQDirectConfig.java`, `infrastructure/messagequeue/LocalEventDispatcher.java`, `DynamicBindingInstaller.java`, `DirectMessageListener.java` | `afterCommit()` RabbitMQ publishing to `the.direct.exchange`, per-node `AnonymousQueue` ref-counted bindings, `InternalEvent` -> `SocketEvent` push |
 | Destinations | `infrastructure/constants/WebsocketDestination.java` | Canonical pattern mapping shared by WS handshake, STOMP subscribe, and RabbitMQ routing keys |
@@ -44,6 +44,7 @@ sequenceDiagram
     C->>A: 1. POST /api/v1/ws-ticket (+ Bearer JWT)
     A->>A: Verify peacockxt:session:token:<jwt> -> inject X-User-Id
     A->>T: Forward /api/v1/ws-ticket
+    T->>T: Validate userId > 0 & UserProvider.hasUser(userId) (400 if invalid)
     T->>R: SET peacockxt:ws_ticket:{uuid} = "{userId}" (TTL 30s)
     T-->>C: 200 OK { ticket, expiresInSeconds: 30 }
 
@@ -118,7 +119,7 @@ flowchart LR
 ## 4. Endpoints, Destinations & Wire Envelopes
 
 ### 4.1 Connection Endpoints & Query Parameters
-- **Ticket Issue:** `POST /api/v1/ws-ticket` (requires APISIX Bearer auth -> `X-User-Id`) -> returns `{ "ticket": "<uuid>", "expiresInSeconds": 30 }`.
+- **Ticket Issue:** `POST /api/v1/ws-ticket` (requires APISIX Bearer auth -> `X-User-Id`; rejects `userId <= 0` or unknown users via `UserProvider.hasUser` with HTTP `400 BUSINESS_RULE_VIOLATION` before writing to Redis) -> returns `{ "ticket": "<uuid>", "expiresInSeconds": 30 }`.
 - **Native WebSocket Upgrade:** `/ws?ticket=<uuid>&destination=<ENUM>&targetId=<snowflakeId>`
 - **SockJS Fallback Upgrade:** `/ws-sockjs?ticket=<uuid>&destination=<ENUM>&targetId=<snowflakeId>` (CORS `allowedOriginPatterns = "*"`).
 
@@ -126,11 +127,11 @@ flowchart LR
 
 | `destination` Param | Resolved STOMP / MQ Routing Key | `targetId` Required? | Security Check (`WebSocketSecurityService`) |
 | :--- | :--- | :---: | :--- |
-| `TEAM` | `/topic/team.{teamId}` | Yes | `TeamProvider.getTeam(teamId) != null` & user has membership in team |
-| `CHANNEL` | `/topic/channel.{channelId}` | Yes | `ChannelProvider.getChannel(channelId) != null` & user has membership in `channel.teamId` |
-| `POST` | `/topic/post.{postId}` | Yes | `PostProvider.getPost(postId) != null` & user has membership in `post.teamId` |
+| `TEAM` | `/topic/team.{teamId}` | Yes | `TeamProvider.getTeam(teamId)` exists, `status != "DELETED"`, and user has membership in team |
+| `CHANNEL` | `/topic/channel.{channelId}` | Yes | `ChannelProvider.getChannel(channelId)` exists, `status != "DELETED"`, and `teamAuthorized(userId, channel.teamId)` passes (active parent team + membership) |
+| `POST` | `/topic/post.{postId}` | Yes | `PostProvider.getPost(postId)` exists, `status != "DELETED"`, and `teamAuthorized(userId, post.teamId)` passes (active parent team + membership) |
 | `PRIVATE_SESSION` | `/topic/session.{sessionId}` | Yes | `PrivateSessionProvider.getPrivateSession(sessionId) != null` & `userId` is `connectorId` or `receiverId` |
-| `USER` | `/topic/user.{userId}` | Ignored *(uses `WS_USER_ID`)* | Always authorized for the ticket owner (`return true`) |
+| `USER` | `/topic/user.{userId}` | Ignored *(uses `WS_USER_ID`)* | Defense-in-depth `userAuthorized(userId)`: `userId > 0` & `UserProvider.hasUser(userId)` |
 
 ### 4.3 Outbound Frame Payload (`SocketEvent<T>`) & AsyncAPI Contract
 - Full AsyncAPI `3.0.0` event contract across all domain services: [Docs/asyncapi.yaml](../asyncapi.yaml).
@@ -163,6 +164,6 @@ flowchart LR
 ## 6. Known Caveats & Operational Notes
 
 1. **Multi-Node Sticky Handshake Behind APISIX / Cloudflare:** SockJS polling uses session state and `/ws` uses single-connection binding, so APISIX Route 2 uses `type: chash` on `remote_addr` (`apisix.yaml`). Behind `cloudflared`, `remote_addr` reflects the tunnel container IP when running `peacock-app > 1` node — acceptable while running 1 node or native WebSocket single-upgrade `/ws` directly.
-2. **Soft-Deleted Resource Checks:** `WebSocketSecurityService` validates resource existence and team membership / session participation via `TeamProvider`, `ChannelProvider`, and `PostProvider`, which do not explicitly reject `"DELETED"` status rows.
+2. **Soft-Deleted Resource & Ghost-User Protection:** `WebSocketSecurityService` explicitly rejects `"DELETED"` status rows for `TEAM`, `CHANNEL`, and `POST` (and cascades parent-team active/membership checks from `CHANNEL`/`POST` into `teamAuthorized`). Personal `USER` handshakes also verify `userId > 0 && UserProvider.hasUser(userId)` as defense-in-depth alongside `WsTicketController`'s pre-issuance check.
 3. **One Destination Per Connection Model:** Clients switching active channels/posts either open a new `/ws` connection per active view/ticket or maintain separate connections for `/topic/team.{id}`, `/topic/channel.{id}`, and `/topic/user.{id}`.
 4. **Java 21 Virtual-Thread Compatibility:** Inbound rate limiting uses per-session `AtomicLong` CAS updates inside `sessionAttributes` (`ConcurrentHashMap` for `activeBindings` / `subscriptionCounts`) with zero blocking monitors that could pin carrier threads.

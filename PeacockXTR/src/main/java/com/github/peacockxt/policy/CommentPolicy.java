@@ -14,8 +14,8 @@ public class CommentPolicy {
     private static final String READER_ROLE = "READER";
 
     /**
-     * Dùng cho luồng tạo comment thông thường (CreateCommentService).
-     * Kiểm tra đầy đủ quyền + content không null/blank + replyToId cùng post.
+     * Validates standard comment creation ({@code CreateCommentService}):
+     * checks write permissions, non-blank content, and same-post {@code replyToId} ownership.
      */
     public void validateCreateComment(Long userId,
                                       CacheMembership membership,
@@ -23,8 +23,7 @@ public class CommentPolicy {
                                       String content,
                                       Long replyToId,
                                       CacheComment replyTarget) {
-        // [FIX BUG 5] Chặn content null/rỗng ngay tại Policy để trả về HTTP 400
-        // thay vì để lọt xuống MySQL gây DataIntegrityViolationException (HTTP 500).
+        // Reject null/blank content in the policy to return HTTP 400 instead of hitting a DB NOT NULL constraint (HTTP 500)
         if (content == null || content.isBlank()) {
             throw new BusinessLogicException("Comment content must not be blank");
         }
@@ -33,8 +32,8 @@ public class CommentPolicy {
     }
 
     /**
-     * Dùng cho luồng xin upload policy (PrivateStorageController) - nơi chưa có nội dung text cuối cùng,
-     * nhưng vẫn phải chặn quyền tạo comment và lỗ hổng replyToId cross-post/cross-team.
+     * Validates upload-policy issuance ({@code PrivateStorageController}) where final comment text is not yet
+     * present, while still enforcing comment permissions and blocking cross-post/cross-team {@code replyToId} IDOR.
      */
     public void validateCreateComment(Long userId,
                                       CacheMembership membership,
@@ -65,8 +64,7 @@ public class CommentPolicy {
             throw new BusinessLogicException("User does not have permission to comment");
         }
 
-        // [FIX BUG 2 - IDOR] Nếu có replyToId, comment được reply bắt buộc phải tồn tại
-        // và thuộc ĐÚNG post hiện tại (ngăn đọc trộm nội dung comment của post/team khác).
+        // IDOR guard: when replyToId is provided, the target comment must exist, belong to this post, and not be deleted
         if (replyToId != null) {
             if (replyTarget == null) {
                 throw new BusinessLogicException("Replied comment is not found");
@@ -85,7 +83,7 @@ public class CommentPolicy {
                                       CachePost post,
                                       Comment comment,
                                       String newContent) {
-        // [FIX BUG 5 - mở rộng cho PUT] Tránh lỗi 500 tương tự nếu update với content null/blank.
+        // Reject null/blank updated content early to prevent DB NOT NULL errors (HTTP 500)
         if (newContent == null || newContent.isBlank()) {
             throw new BusinessLogicException("Comment content must not be blank");
         }
@@ -98,8 +96,7 @@ public class CommentPolicy {
             throw new BusinessLogicException("Post has been deleted");
         }
 
-        // [FIX BUG 3] Ràng buộc comment phải thuộc đúng postId trên URL path,
-        // tránh sửa nhầm và broadcast sự kiện UPDATE_COMMENT sang topic của post khác.
+        // Bind the comment to the URL path postId to prevent cross-post edits and misrouted UPDATE_COMMENT broadcasts
         if (!post.getPostId().equals(comment.getPostId())) {
             throw new BusinessLogicException("Comment does not belong to this post");
         }
@@ -126,8 +123,8 @@ public class CommentPolicy {
     }
 
     /**
-     * [FIX BUG 4] Gom toàn bộ logic kiểm tra xóa comment vào Policy cho đồng bộ với Create/Update,
-     * đồng thời xác thực postId từ URL path khớp với comment.getPostId().
+     * Centralizes comment deletion validation in the policy, ensuring the URL path {@code postId}
+     * matches {@code comment.getPostId()} and enforcing creator/admin authorization.
      */
     public void validateDeleteComment(Long userId,
                                       CacheMembership membership,
@@ -138,12 +135,12 @@ public class CommentPolicy {
             throw new BusinessLogicException("Comment not found or already deleted");
         }
 
-        // Nếu path postId không tồn tại -> postProvider trả null -> chặn luôn tại đây (HTTP 400).
+        // Reject missing or soft-deleted path postId with HTTP 400
         if (post == null || DELETED_STATUS.equals(post.getStatus())) {
             throw new BusinessLogicException("Post not found or has been deleted");
         }
 
-        // Chặn trường hợp truyền postId của bài viết khác trên URL để xóa comment bài này.
+        // Prevent cross-post deletion via a mismatched postId in the URL path
         if (!post.getPostId().equals(comment.getPostId())) {
             throw new BusinessLogicException("Comment does not belong to this post");
         }

@@ -28,8 +28,8 @@ public class UpdateTeamService {
     private final TeamRepository teamRepository;
     private final TeamChannelRedisDao teamChannelRedisDao;
     private final UserProvider userProvider;
-    private final MembershipProvider membershipProvider;   // [FIX IDOR]
-    private final LocalEventDispatcher localEventDispatcher; // [FIX MISSING EVENT]
+    private final MembershipProvider membershipProvider;
+    private final LocalEventDispatcher localEventDispatcher;
 
     private final String event_name = "UPDATE_TEAM";
     private final String UPDATED_STATUS = "UPDATED";
@@ -46,12 +46,12 @@ public class UpdateTeamService {
             throw new BusinessLogicException("Team does not exist");
         }
 
-        // [FIX TOMBSTONE RESURRECTION] Cấm sửa team đã bị xóa mềm.
+        // Prevent tombstone resurrection on soft-deleted teams
         if (DELETED_STATUS.equals(team.getStatus())) {
             throw new BusinessLogicException("Cannot update a deleted team");
         }
 
-        // [FIX IDOR] Xác thực userId thực sự thuộc team này và có quyền OWNER/ADMIN.
+        // Verify caller actually belongs to this team with OWNER or ADMIN role
         CacheMembership membership = membershipProvider.getMembershipByUserAndTeam(userId, teamId);
         if (membership == null) {
             throw new BusinessLogicException("User does not belong to this team");
@@ -67,7 +67,6 @@ public class UpdateTeamService {
         team.setUpdateAt(LocalDateTime.now());
 
         teamRepository.save(team);
-        // [FIX MISSING EVENT] Gửi UPDATE_TEAM lên RabbitMQ (builder đã có sẵn).
         localEventDispatcher.dispatchToRabbitMQ(internalEventBuilder(team));
 
         CacheTeam cacheTeam = CacheTeam.builder()

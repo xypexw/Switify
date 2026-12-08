@@ -105,7 +105,7 @@ public class CreateDirectMessageService {
     }
 
     private void validateCreate(Long senderId, String content, Long replyToId, Long privateSessionId) {
-        // [FIX BUG 6] Chặn content null hoặc toàn khoảng trắng thay vì lưu thẳng NULL xuống DB.
+        // Reject null or blank content instead of persisting NULL to the database
         if (content == null || content.isBlank()) {
             throw new BusinessLogicException("Message content must not be blank");
         }
@@ -119,14 +119,14 @@ public class CreateDirectMessageService {
             throw new BusinessLogicException("session does not exist");
         }
 
-        // [FIX BUG 2] Chỉ 1 trong 2 người thuộc session mới được phép gửi tin vào session này.
+        // Only participants (connector or receiver) may send messages in this session
         boolean isParticipant = senderId.equals(privateSession.getConnectorId())
                 || senderId.equals(privateSession.getReceiverId());
         if (!isParticipant) {
             throw new BusinessLogicException("User does not belong to this session");
         }
 
-        // [FIX BUG 3 - IDOR] Nếu có replyToId, tin nhắn gốc phải tồn tại và thuộc ĐÚNG session này.
+        // IDOR guard: when replyToId is provided, the target message must exist, belong to this session, and not be deleted
         if (replyToId != null) {
             CacheDirectMessage replyTarget = directMessageProvider.getMessage(replyToId);
             if (replyTarget == null) {

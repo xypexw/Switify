@@ -30,7 +30,7 @@ PeacockXTR runs horizontally across multiple stateless application nodes. Client
 
 | Enum Constant | Pattern (STOMP Destination & RabbitMQ Routing Key) | Domain Events Routed Here |
 | :--- | :--- | :--- |
-| `TEAM` | `/topic/team.%s` | `CREATE_TEAM`, `CREATE_CHANNEL`, `UPDATE_CHANNEL`, `DELETE_CHANNEL`, `CREATE_POST`, `UPDATE_POST`, `DELETE_POST`, `CREATE_EVENT`, `DELETE_EVENT`, `CREATE_EMOJI`, `DELETE_EMOJI` |
+| `TEAM` | `/topic/team.%s` | `CREATE_TEAM`, `UPDATE_TEAM`, `DELETE_TEAM`, `CREATE_CHANNEL`, `UPDATE_CHANNEL`, `DELETE_CHANNEL`, `CREATE_POST`, `UPDATE_POST`, `DELETE_POST`, `CREATE_EVENT`, `DELETE_EVENT`, `CREATE_EMOJI`, `DELETE_EMOJI` |
 | `CHANNEL` | `/topic/channel.%s` | `CREATE_MESSAGE`, `UPDATE_MESSAGE`, `DELETE_MESSAGE` |
 | `POST` | `/topic/post.%s` | `CREATE_COMMENT`, `UPDATE_COMMENT`, `DELETE_COMMENT` |
 | `PRIVATE_SESSION` | `/topic/session.%s` | `CREATE_PRIVATE_MESSAGE`, `UPDATE_PRIVATE_MESSAGE`, `DELETED_PRIVATE_MESSAGE` |

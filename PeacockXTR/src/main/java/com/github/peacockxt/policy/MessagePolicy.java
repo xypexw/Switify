@@ -24,11 +24,11 @@ public class MessagePolicy {
     private final TeamPermission teamPermission;
     private final ChannelProvider channelProvider;
     private final UserProvider userProvider;
-    private final MessageProvider messageProvider; // [FIX] Dùng sẵn provider để check replyId có cache
+    private final MessageProvider messageProvider;
 
     /**
-     * [GIỮ NGUYÊN SIGNATURE] Để PrivateStorageController gọi không bị vỡ,
-     * đồng thời vá luôn bug cross-team & spoof membership khi xin upload-policy.
+     * Validates channel write access and membership ownership/team binding (also used by
+     * {@code PrivateStorageController} when issuing {@code MESSAGE_FILE} upload policies).
      */
     public void validateCanCreateMessage(Long channelId, Long membershipId, Long userId) {
         CacheChannel channel = validateActiveChannel(channelId);
@@ -40,8 +40,8 @@ public class MessagePolicy {
     }
 
     /**
-     * [FIX] Overload cho CreateMessageService: chạy full check quyền ở trên
-     * + chặn content null/blank (fix 500) + chặn replyId chéo channel/team (fix leak).
+     * Full validation for {@code CreateMessageService}: enforces channel/membership permissions,
+     * rejects null/blank content, and prevents cross-channel/cross-team {@code replyId} leaks.
      */
     public void validateCanCreateMessage(
             Long channelId,
@@ -62,11 +62,11 @@ public class MessagePolicy {
     }
 
     /**
-     * [FIX] Đủ 4 lớp chặn khi Edit:
-     * 1) Channel hợp lệ + user/membership khớp team & khớp chủ
-     * 2) Message thuộc đúng channelId (chặn cross-channel IDOR)
-     * 3) Đúng tác giả mới được sửa + không sửa tin đã DELETED (chặn hồi sinh tombstone)
-     * 4) Content không null/blank (chặn 500 MySQL NOT NULL)
+     * Enforces 4-layer edit authorization:
+     * 1) Active channel with user/membership ownership and team binding.
+     * 2) Message belongs to {@code channelId} (blocks cross-channel IDOR).
+     * 3) Author-only edit, non-READER role, and non-DELETED message (prevents tombstone resurrection).
+     * 4) Non-null, non-blank content.
      */
     public void validateCanEditMessage(
             Long channelId,
@@ -79,15 +79,15 @@ public class MessagePolicy {
         validateUserAndMembership(channel, membershipId, userId);
         validateMessageBelongsToChannel(channelId, message);
 
-        // 1) Check quyền sở hữu trước (không phải tác giả -> chặn ngay)
+        // 1) Verify message authorship first
         if (!Objects.equals(userId, message.getSenderId())) {
             throw new BusinessLogicException("User is not authorized to edit this message");
         }
-        // 2) Tác giả bị giáng xuống READER -> không cho sửa tin cũ
+        // 2) Block authors demoted to READER from editing old messages
         if (teamPermission.isReader(membershipId, userId)) {
             throw new BusinessLogicException("editing message is not allowed for reader membership");
         }
-        // 3) Check trạng thái & nội dung
+        // 3) Reject edits on soft-deleted messages and validate content
         if (DELETED_STATUS.equals(message.getStatus())) {
             throw new BusinessLogicException("Cannot edit a deleted message");
         }
@@ -97,7 +97,7 @@ public class MessagePolicy {
     }
 
     /**
-     * [FIX] Chặn cross-channel IDOR và non-author khi Delete.
+     * Validates channel message deletion, blocking cross-channel IDOR and non-author deletes.
      */
     public void validateCanDeleteMessage(
             Long channelId,
@@ -109,7 +109,7 @@ public class MessagePolicy {
         validateUserAndMembership(channel, membershipId, userId);
         validateMessageBelongsToChannel(channelId, message);
 
-        // Check chính chủ trước khi check DELETED để không lộ trạng thái tin cho người ngoài
+        // Check authorship before DELETED status to avoid leaking deletion state to outsiders
         if (!Objects.equals(userId, message.getSenderId())) {
             throw new BusinessLogicException("User is not authorized to delete this message");
         }
@@ -119,7 +119,7 @@ public class MessagePolicy {
     }
 
     /**
-     * [GIỮ NGUYÊN] Không đụng signature để PrivateStorageController & ReadMessageService chạy bình thường.
+     * Validates read access to a channel for {@code ReadMessageService} and {@code PrivateStorageController}.
      */
     public void validateCanReadMessage(Long channelId, Long membershipId) {
         CacheChannel channel = channelProvider.getChannel(channelId);
@@ -138,7 +138,7 @@ public class MessagePolicy {
         }
     }
 
-    // --- Helper gom logic dùng chung (KISS) ---
+    // Shared validation helpers
 
     private CacheChannel validateActiveChannel(Long channelId) {
         CacheChannel channel = channelProvider.getChannel(channelId);
@@ -159,11 +159,11 @@ public class MessagePolicy {
         if (membership == null) {
             throw new BusinessLogicException("Membership does not exist");
         }
-        // [FIX] Chặn user A mượn membershipId của user B (VD: Maya spoof Sarah)
+        // Prevent spoofing another user's membershipId
         if (!Objects.equals(membership.getUserId(), userId)) {
             throw new BusinessLogicException("Membership does not belong to this user");
         }
-        // [FIX] Chặn user team 2 gửi/sửa/xóa vào channel team 1
+        // Prevent cross-team access to another team's channel
         if (!Objects.equals(channel.getTeamId(), membership.getTeamId())) {
             throw new BusinessLogicException("membership is not belong to this team");
         }
@@ -173,14 +173,14 @@ public class MessagePolicy {
         if (message == null) {
             throw new BusinessLogicException("Message does not exist");
         }
-        // [FIX] Chặn IDOR dùng channelId team 2 nhưng truyền messageId team 1
+        // Prevent cross-channel IDOR via mismatched channelId and messageId
         if (!Objects.equals(channelId, message.getChannelId())) {
             throw new BusinessLogicException("Message does not belong to this channel");
         }
     }
 
     private void validateContentNotBlank(String content) {
-        // [FIX] Chặn content null/rỗng trước khi chạm MySQL NOT NULL -> trả 400 thay vì 500
+        // Reject null/blank content before hitting the DB NOT NULL constraint (HTTP 400 instead of 500)
         if (content == null || content.isBlank()) {
             throw new BusinessLogicException("Message content must not be null or blank");
         }

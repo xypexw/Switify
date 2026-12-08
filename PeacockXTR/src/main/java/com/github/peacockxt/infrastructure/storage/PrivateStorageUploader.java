@@ -49,7 +49,7 @@ public class PrivateStorageUploader {
             "application/x-javascript",
             "text/ecmascript",
             "application/ecmascript",
-            "application/xml", // [FIX BUG 1] Chặn XML có thể nhúng script qua XHTML namespace
+            "application/xml", // Block XML payloads that can execute scripts via XHTML namespaces
             "text/xml"
     );
 
@@ -116,13 +116,13 @@ public class PrivateStorageUploader {
             throw new BusinessLogicException("contentType is required");
         }
         String normalized = contentType.trim().toLowerCase(Locale.ROOT);
-        // [FIX BUG 1] Đổi > 0 thành >= 0 để ";text/html" bị cắt thành chuỗi rỗng "" và bị chặn ngay.
+        // Strip parameters starting at index >= 0 so leading-semicolon values like ";text/html" collapse to "" and fail validation
         int semicolonIdx = normalized.indexOf(';');
         if (semicolonIdx >= 0) {
             normalized = normalized.substring(0, semicolonIdx).trim();
         }
 
-        // [FIX BUG 1] Bắt buộc đúng cú pháp MIME (type/subtype) và chặn luôn mọi biến thể +xml (trừ Office docx/xlsx không có +xml).
+        // Enforce strict MIME syntax (type/subtype) and block all +xml variants (Office docx/xlsx do not end with +xml)
         if (!MIME_TYPE_PATTERN.matcher(normalized).matches()
                 || BLOCKED_CONTENT_TYPES.contains(normalized)
                 || normalized.endsWith("+xml")) {

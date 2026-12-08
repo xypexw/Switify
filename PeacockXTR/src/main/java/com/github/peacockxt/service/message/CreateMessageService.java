@@ -38,7 +38,7 @@ public class CreateMessageService {
 
     @Transactional
     public void createMessage(Long senderId, String content, Long replyId, Long channelId, Long membershipId) {
-        // [FIX] Đổi sang gọi overload 5 tham số để check thêm content & replyId
+        // Use the 5-arg overload to also validate non-blank content and same-channel replyId
         messagePolicy.validateCanCreateMessage(channelId, membershipId, senderId, content, replyId);
 
         Message message = messageBuilder(senderId, content, replyId, channelId);

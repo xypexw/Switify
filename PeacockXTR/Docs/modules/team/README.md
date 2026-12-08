@@ -25,7 +25,7 @@ Base path: `/api/v1/teams`
 
 | Method | Path | `@Idempotent` | Required Headers | Request / Query | Response |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| `GET` | `/api/v1/teams` | No | — | `?teamIds=1,2,3` (max `100`) | `200 OK` -> `List<TeamResponse>` |
+| `GET` | `/api/v1/teams` | No | `X-User-Id` *(bound `required = false` so service returns HTTP `400`)* | `?teamIds=1,2,3` (max `100`) | `200 OK` -> `List<TeamResponse>` |
 | `POST` | `/api/v1/teams` | **Yes** | `X-Idempotency-Key`, `X-User-Id` | `CreateTeamRequest(name, description, type)` | `201 Created` |
 | `PUT` | `/api/v1/teams/{teamId}` | **Yes** | `X-Idempotency-Key`, `X-User-Id` | `UpdateTeamRequest(description, type)` | `200 OK` |
 | `DELETE` | `/api/v1/teams/{teamId}` | **Yes** | `X-Idempotency-Key`, `X-User-Id`, `X-User-Role` | — | `200 OK` |
@@ -42,20 +42,20 @@ Base path: `/api/v1/teams`
 
 ## 4. Authorization & Validation Rules
 
-- **Bulk Read (`ReadTeamService`):** Rejects `teamIds.size() > 100` (`MAX_BULK_TEAMS`) with `BusinessLogicException`. Deduplicates input IDs via `LinkedHashSet` and filters out `status == "DELETED"`.
-- **Create (`CreateTeamService`):** Validates `userProvider.hasUser(userId)`.
-- **Update (`UpdateTeamService`):** Validates `userProvider.hasUser(userId)` and team existence. *(Role enforcement is delegated to BFF.)*
-- **Delete (`DeleteTeamService`):** Validates `userProvider.hasUser(userId)` and requires `X-User-Role` to be `"OWNER"` or `"ADMIN"`.
+- **Bulk Read (`ReadTeamService`):** Requires authenticated existing user (`X-User-Id` verified via `UserProvider.hasUser`), rejects `teamIds.size() > 100` (`MAX_BULK_TEAMS`), deduplicates non-null IDs via `LinkedHashSet`, **scopes results strictly to teams where `membershipProvider.getMembershipByUserAndTeam(userId, teamId) != null`** (IDOR protection), skips `DELETED` teams, and never caches `DELETED` rows from MySQL (prevents cache pollution).
+- **Create (`CreateTeamService`):** Rejects null or blank `name` (`400`) and validates `userId != null && userProvider.hasUser(userId)`.
+- **Update (`UpdateTeamService`):** Validates user exists, team exists, `team.status != "DELETED"` (prevents tombstone resurrection), and verifies actual membership via `membershipProvider.getMembershipByUserAndTeam(userId, teamId)` with role `"OWNER"` or `"ADMIN"`.
+- **Delete (`DeleteTeamService`):** Validates user exists, fast-fails if `X-User-Role` header is not `"OWNER"`/`"ADMIN"`, verifies team exists and is not already `"DELETED"`, and **cross-checks actual team membership and `"OWNER"`/`"ADMIN"` role via `MembershipProvider`** (prevents spoofed `X-User-Role` header bypass).
 
 ---
 
 ## 5. Internal Execution Flows
 
 ### 5.1 Bulk Read (`ReadTeamService.getTeamForBulkAPI`)
-1. Rejects empty list (`[]`) or `> 100` IDs. Deduplicates IDs preserving order.
-2. Calls `teamChannelRedisDao.getAllTeamInfo(uniqueIds)` (`MGET`) into `Map<Long, CacheTeam> teamMap`.
-3. Collects `missingIds` not present in `teamMap`.
-4. Queries `teamRepository.getTeamsByTeamIds(missingIds)`, populates `teamMap`, and batch-caches missing entries via `teamChannelRedisDao.saveTeamInfoBatch(toCache)`.
+1. Validates `userId != null && userProvider.hasUser(userId)`; returns `[]` on empty list and rejects `> 100` IDs.
+2. Deduplicates non-null `teamIds` preserving order and keeps only IDs where `membershipProvider.getMembershipByUserAndTeam(userId, id) != null`.
+3. Calls `teamChannelRedisDao.getAllTeamInfo(uniqueIds)` (`MGET`) into `Map<Long, CacheTeam> teamMap`.
+4. Collects `missingIds` not present in `teamMap`, queries `teamRepository.getTeamsByTeamIds(missingIds)`, skips any `status == "DELETED"` entities (never writes `DELETED` rows to Redis), and batch-caches active entries via `teamChannelRedisDao.saveTeamInfoBatch(toCache)`.
 5. Iterates `uniqueIds` in original order and emits `TeamResponse` skipping any entry where `"DELETED".equals(team.getStatus())`.
 
 ### 5.2 Create Team (`CreateTeamService.createTeam`)
@@ -81,13 +81,15 @@ sequenceDiagram
 ```
 
 ### 5.3 Update Team (`UpdateTeamService.updateTeamService`)
-1. Loads managed `Team`, updates `description`, `type`, `status = "UPDATED"`, `updateBy`, `updateAt`, and persists to MySQL.
-2. On `afterCommit()`, overwrites `TEAM_INFO` via `teamChannelRedisDao.saveTeamInfo(cacheTeam)`.
+1. Validates user, active non-`DELETED` team, and `OWNER`/`ADMIN` membership via `MembershipProvider`.
+2. Updates `description`, `type`, `status = "UPDATED"`, `updateBy`, `updateAt`, persists to MySQL, and dispatches `UPDATE_TEAM` to `/topic/team.{teamId}` via `LocalEventDispatcher`.
+3. On `afterCommit()`, overwrites `TEAM_INFO` via `teamChannelRedisDao.saveTeamInfo(cacheTeam)`.
 
 ### 5.4 Delete Team & Cascade Purge (`DeleteTeamService.deleteTeam`)
-1. Inside `@Transactional`: sets `team.status = "DELETED"`, saves `Team`.
+1. Inside `@Transactional`: validates user, `X-User-Role` hint, active non-`DELETED` team, and verified `OWNER`/`ADMIN` membership via `MembershipProvider`; sets `team.status = "DELETED"`, saves `Team`.
 2. Calls `membershipProvider.getMembershipIdsFromTeam(teamId)` and `membershipProvider.deleteBulkMembership(membershipIds, teamId)` (hard-deletes all team memberships in MySQL and registers `afterCommit` removal of `MBS_INFO`, per-user `USER_MBS` entries, and `MBS_IN_TEAMS`).
-3. Registers `afterCommit()` cascade cleanup on Redis:
+3. Dispatches `DELETE_TEAM` to `/topic/team.{teamId}` via `LocalEventDispatcher` (fires `afterCommit()`).
+4. Registers `afterCommit()` cascade cleanup on Redis:
    - `teamChannelRedisDao.deleteTeamInfo(teamId)` (`TEAM_INFO`)
    - `teamChannelRedisDao.removeAllChannelIndexesInTeam(teamId)` (`TEAM_CHANNELS`)
    - `postRedisDao.deleteTeamPostIndex(teamId)` (`TEAM_POST_INDEX`)
@@ -101,8 +103,8 @@ sequenceDiagram
 | Service | Event Type | Destination (`WebsocketDestination`) | Currently Dispatched? |
 | :--- | :--- | :--- | :---: |
 | `CreateTeamService` | `CREATE_TEAM` | `/topic/team.{teamId}` | **Yes** |
-| `UpdateTeamService` | `UPDATE_TEAM` | `/topic/team.{teamId}` | **No** *(builder method exists, not currently dispatched)* |
-| `DeleteTeamService` | `DELETE_TEAM` | `/topic/team.{teamId}` | **No** *(builder method exists, not currently dispatched)* |
+| `UpdateTeamService` | `UPDATE_TEAM` | `/topic/team.{teamId}` | **Yes** |
+| `DeleteTeamService` | `DELETE_TEAM` | `/topic/team.{teamId}` | **Yes** |
 
 ---
 

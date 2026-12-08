@@ -41,8 +41,8 @@ public class CreateEventService {
     private final EventRedisDao eventRedisDao;
     private final TeamRepository teamRepository;
     private final TeamProvider teamProvider;
-    private final UserProvider userProvider;             // [FIX BUG 3]
-    private final MembershipProvider membershipProvider; // [FIX BUG 3]
+    private final UserProvider userProvider;
+    private final MembershipProvider membershipProvider;
     private final SnowflakeIdGenerator snowflakeIdGenerator;
 
     @Transactional
@@ -77,16 +77,16 @@ public class CreateEventService {
     }
 
     /**
-     * Self-contained guard của riêng CreateEventService.
+     * Self-contained validation guard for event creation.
      */
     private void validateCreate(String title, Long creatorId, Long membershipId,
                                 LocalDateTime startTime, LocalDateTime endTime, Long teamId) {
-        // [FIX BUG 4] Chặn title null/rỗng để trả HTTP 400 thay vì lọt xuống MySQL gây 500.
+        // Reject null or blank title early to return HTTP 400 instead of hitting a DB NOT NULL constraint (HTTP 500)
         if (title == null || title.isBlank()) {
             throw new BusinessLogicException("Event title must not be blank");
         }
 
-        // [FIX BUG 5] Chặn thời gian null hoặc endTime <= startTime.
+        // Require both timestamps and enforce endTime > startTime
         if (startTime == null || endTime == null) {
             throw new BusinessLogicException("Event startTime and endTime are required");
         }
@@ -94,13 +94,13 @@ public class CreateEventService {
             throw new BusinessLogicException("Event endTime must be after startTime");
         }
 
-        // [FIX BUG 2 & 5] Chặn tạo event trong team không tồn tại hoặc đã bị xóa mềm.
+        // Block creating events in non-existent or soft-deleted teams
         CacheTeam team = teamProvider.getTeam(teamId);
         if (team == null || DELETED_STATUS.equals(team.getStatus())) {
             throw new BusinessLogicException("Team does not exist");
         }
 
-        // [FIX BUG 3] Kiểm tra user tồn tại, thuộc đúng team, và không phải READER.
+        // Verify caller exists, belongs to this team, and does not hold the READER role
         if (creatorId == null || !userProvider.hasUser(creatorId)) {
             throw new BusinessLogicException("User does not exist");
         }

@@ -7,6 +7,7 @@
 - **Cache & Coordination:** Redis (Spring Data Redis + Commons Pool2 + Jackson Blackbird)
 - **Realtime Backplane:** RabbitMQ (Spring AMQP — Direct Exchange `the.direct.exchange`) + hardened read-only STOMP over WebSocket (`WebSocketConfig`, `WsTicketHandshakeInterceptor`, `WebSocketBindingInterceptor`, `SimpMessagingTemplate`) -> [Docs/websocket](./websocket/README.md)
 - **Authentication & Hashing:** JJWT `0.11.5` (HS256), Argon2id (`Argon2PasswordEncoder.defaultsForSpringSecurity_v5_8()` via BouncyCastle)
+- **Serialization:** Global `JacksonConfig` registers `BlackbirdModule` and `JavaTimeModule`, disables `WRITE_DATES_AS_TIMESTAMPS` (ISO-8601 output), and ignores unknown properties
 - **Scheduling & Observability:** `@EnableScheduling` (`PeacockXtApplication`), Spring Actuator + Micrometer Prometheus, OpenAPI (`springdoc-openapi-starter-webmvc-ui:2.8.16`), SLF4J MDC (`MDCLogFilter`)
 
 ---
@@ -42,7 +43,7 @@ flowchart TD
 | `filter/rest/` | `MDCLogFilter` (`@Order(1)`) and `IdempotencyInterceptor` (`/api/**`) | Applied transparently across REST endpoints. |
 | `service/<domain>/` | Single-responsibility use-case classes (`Create*`, `Read*`, `Update*`/`Edit*`, `Delete*`) | Owns `@Transactional` boundaries, MySQL writes, `afterCommit()` cache updates/invalidations, and `LocalEventDispatcher` calls. |
 | `service/provider/` | Read-through cached single-entity lookup helpers (`UserProvider`, `TeamProvider`, `MembershipProvider`, `ChannelProvider`, `PostProvider`, `PrivateSessionProvider`, `TeamPermission`, etc.) | Returns flat `Cache*` POJOs (never raw JPA entities with open lazy proxies). |
-| `policy/` | Reusable validation & authorization rules (`MessagePolicy`, `PostPolicy`, `CommentPolicy`) | Throws `BusinessLogicException` (mapped to HTTP 400 by `GlobalExceptionHandler`). |
+| `policy/` | Reusable validation & authorization rules (`MessagePolicy`, `CommentPolicy`) *(Team, Channel, Post, Event, and DM services use self-contained service guards)* | Throws `BusinessLogicException` (mapped to HTTP 400 by `GlobalExceptionHandler`). |
 | `repository/implementation/` | Spring Data JPA repositories operating on `models/*` | Handles all MySQL persistence and cursor-based index queries (`id < :cursorId ORDER BY id DESC`). |
 | `models/` | JPA `@Entity` classes mapped to MySQL tables | **Never serialized directly into Redis.** |
 | `infrastructure/cache/models/` | 11 flat 1:1 `Cache*` POJOs mirroring DB columns | **Sole data contract** stored in typed `RedisTemplate<String, Cache*>` beans. |
@@ -50,7 +51,7 @@ flowchart TD
 | `infrastructure/constants/` | `RedisKey` (canonical key patterns, data types, base TTLs) and `WebsocketDestination` | Single source of truth for Redis keyspace and RabbitMQ/STOMP routing patterns. |
 | `infrastructure/messagequeue/` | `LocalEventDispatcher`, `DirectMessageListener`, `DynamicBindingInstaller` | Bridges transactional writes to RabbitMQ and fans out to WebSocket nodes. |
 
-> **Storage Integration:** Object storage (`configuration/MinioConfig`, `infrastructure/storage/*`, `controller/PublicStorageController`, `controller/PrivateStorageController`, `controller/MinioWebhookController`, `service/storage/MinioWebhookService`) operates via locked `PostPolicy` uploads and authenticated webhooks as specified in [ADR-007](./adr/ADR-007-zero-trust-minio-upload-and-apisix-storage-proxy.md) and [modules/storage](./modules/storage/README.md).
+> **Storage Integration:** Object storage (`configuration/MinioConfig`, `infrastructure/storage/*`, `dto/response/UploadPolicyResponse`, `controller/PublicStorageController`, `controller/PrivateStorageController`, `controller/MinioWebhookController`, `service/storage/MinioWebhookService`) operates via standard S3 `PostPolicy` uploads (`{ uploadUrl, fields }`) and idempotent authenticated webhooks as specified in [ADR-007](./adr/ADR-007-zero-trust-minio-upload-and-apisix-storage-proxy.md) and [modules/Storage](./modules/Storage/README.md).
 
 ---
 

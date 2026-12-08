@@ -18,10 +18,10 @@ PeacockXTR sits behind an API Gateway / Backend-for-Frontend (APISIX + BFF) tier
    - `X-User-Id`: Authenticated caller's Snowflake `userId`.
    - `X-Membership-Id`: Caller's Snowflake `membershipId` for the target team (resolved/aggregated by BFF).
    - `X-Team-Id`: Target `teamId` when not present in the URL path (e.g., `GET /api/v1/posts/{postId}/comments`).
-   - `X-User-Role`: Caller's team role passed by BFF for specific operations (e.g., `DELETE /api/v1/teams/{teamId}`).
+   - `X-User-Role`: Caller's team role passed by BFF for specific operations (e.g., `DELETE /api/v1/teams/{teamId}`), used only as a fast-fail hint — `DeleteTeamService` still verifies actual membership and `OWNER`/`ADMIN` role via `MembershipProvider`.
    - `X-Idempotency-Key`: Client/BFF-provided idempotency token for `@Idempotent` write endpoints.
    - `X-Trace-Id`: Distributed correlation ID; `MDCLogFilter` reads it (or generates a UUID if absent), binds `traceId` and `userId` to SLF4J MDC, echoes `X-Trace-Id` in the response header, and calls `MDC.clear()` in `finally`.
-4. **Domain-Level Ownership Verification:** Even though headers are trusted, policies (`MessagePolicy`, `PostPolicy`, `CommentPolicy`) and services still cross-check relational invariants (e.g., `membership.userId == X-User-Id`, `membership.teamId == teamId`, `post.teamId == teamId`, `userId` is participant of `PrivateSession`) to prevent cross-team or cross-session IDOR.
+4. **Domain-Level Ownership & Defense-in-Depth Verification:** Even though headers are trusted, policies (`MessagePolicy`, `CommentPolicy`), domain services (`Team`, `Channel`, `Post`, `DirectMessage`, `Event`, `Emoji`), and `WebSocketSecurityService` cross-check relational ownership, team/session/post/channel binding, actual persisted roles, and non-`DELETED` status to prevent cross-team, cross-channel, cross-post, cross-session, or spoofed-header IDOR.
 
 ## Invariants & Security Boundaries
 
@@ -32,4 +32,4 @@ PeacockXTR sits behind an API Gateway / Backend-for-Frontend (APISIX + BFF) tier
 ## Consequences
 
 - **Pros:** Thin controllers, zero redundant JWT parsing on every internal call, simplified integration with BFF aggregation.
-- **Cons:** Header spoofing would bypass identity checks if internal network isolation is misconfigured; some write endpoints (noted per module) rely on BFF pre-checking admin roles.
+- **Cons:** Header spoofing of `X-User-Id` would still bypass perimeter identity if internal network isolation is misconfigured; `CreateMembershipService` currently delegates requester admin RBAC to the BFF.

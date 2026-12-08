@@ -53,8 +53,7 @@ public class PublicStorageUploader {
             fields.put(CONTENT_TYPE_FIELD, ALLOWED_CONTENT_TYPE);
             fields.put(META_TYPE_FIELD, metaType);
             fields.put(META_TICKET_FIELD, ticketId);
-            // [FIX BUG 1 - S3 Best Practice] Không nhét uploadUrl vào map fields đã ký
-            // để client gửi nguyên map fields lên MinIO không bị 403 Extra input fields.
+            // Keep uploadUrl separate from the signed S3 fields map so clients can post fields verbatim without 403 errors
             String uploadUrl = normalizeBaseUrl(publicBaseUrl) + "/" + bucketName;
             return new UploadPolicyResponse(uploadUrl, fields);
 
@@ -81,11 +80,10 @@ public class PublicStorageUploader {
         if (objectName == null || objectName.isBlank() || objectName.contains("..") || objectName.contains("\\")) {
             throw new BusinessLogicException("Invalid objectName");
         }
-        // [FIX BUG 2] Gọt sạch mọi dấu '/' ở đầu (vd: "///a.webp" -> "a.webp")
-        // thay vì chỉ cắt đúng 1 ký tự như trước.
+        // Strip all leading slashes (e.g., "///a.webp" -> "a.webp")
         String cleanKey = objectName.trim().replaceFirst("^/+", "");
 
-        // Chặn trường hợp toàn dấu '/' ("///") hoặc chứa "//" lặp giữa đường dẫn ("a//b.webp")
+        // Reject slash-only inputs ("///") and consecutive internal slashes ("a//b.webp")
         if (cleanKey.isBlank() || cleanKey.contains("//")) {
             throw new BusinessLogicException("Invalid objectName");
         }
