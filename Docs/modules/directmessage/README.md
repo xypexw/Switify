@@ -42,8 +42,10 @@ Base path: `/api/v1/private-sessions/{sessionId}/messages`
 
 ## 4. Authorization Rules
 
-- **Read, Update, Delete:** Verifies `privateSession != null` and enforces **participant membership**: `userId.equals(privateSession.connectorId) || userId.equals(privateSession.receiverId)` (prevents cross-session IDOR).
-- **Create:** Verifies `userProvider.hasUser(senderId)` and `privateSession != null`.
+- **Read (`ReadDirectMessageService`):** Verifies `privateSession != null`, `userProvider.hasUser(userId)`, and **participant membership** (`userId.equals(connectorId) || userId.equals(receiverId)`).
+- **Create (`CreateDirectMessageService`):** Rejects null/blank `content` (`400`), verifies `userProvider.hasUser(senderId)`, `privateSession != null`, and **participant membership** (`senderId` is `connectorId` or `receiverId`). When `replyToId != null`, verifies `replyTarget` exists (`DirectMessageProvider`), `replyTarget.sessionId == privateSessionId` (cross-session IDOR guard), and `replyTarget.status != "DELETED"`.
+- **Update (`UpdateDirectMessageService`):** Rejects null/blank `content`, verifies `privateSession != null`, participant membership, message exists, `privateSessionId.equals(message.sessionId)` (cross-session IDOR guard), **sender-only ownership** (`currentUserId.equals(message.senderId)`), and `message.status != "DELETED"` (blocks tombstone resurrection).
+- **Delete (`DeleteDirectMessageService`):** Verifies `privateSession != null`, participant membership, message exists, `privateSessionId.equals(message.sessionId)` (cross-session IDOR guard), **sender-only ownership** (`currentUserId.equals(message.senderId)`), and `message.status != "DELETED"` (blocks duplicate deletion & redundant broadcasts).
 
 ---
 
@@ -58,20 +60,21 @@ Base path: `/api/v1/private-sessions/{sessionId}/messages`
    - On miss & `cursorId != null`: queries MySQL `50` IDs `< cursorId` without mutating the ZSET.
 3. **Batch hydration (`getDirectMessages`):** `getMessagesBatch` -> Map pool -> MySQL `getDirectMessagesByMessageIdIn` for misses -> `multiSetMessageData`.
 4. **Reply hydration (`replyMessageMapBuilder`):** Deduplicates `replyToId`s via `LinkedHashSet` and hydrates via `getDirectMessages`.
-5. Builds `List<DirectMessageResponse>` preserving Tombstone (`DELETED`) rows.
+5. Builds `List<DirectMessageResponse>` preserving Tombstone (`DELETED`) rows, mapping `createAt`, and applying a defense-in-depth read guard that populates `replyToId`/`replyContent`/`replierId` **only** when `sessionId.equals(replyMessage.getSessionId())`.
 
 ### 5.2 Create Direct Message (`CreateDirectMessageService.createDirectMessage`)
-1. Persists `DirectMessage` with Snowflake ID, `status = "DEFAULT"`, `privateSession` proxy inside `@Transactional`.
-2. Dispatches `CREATE_PRIVATE_MESSAGE` to `/topic/session.{privateSessionId}` (fires `afterCommit()`).
-3. On `afterCommit()`: calls `directMessageRedisDao.saveMessage(privateSessionId, cacheDirectMessage)` (`DIRECT_MESSAGE_DATA` + Lua `ADD_IF_EXISTS_SCRIPT` on `SESSION_MSG_INDEX`).
+1. Validates non-blank content, sender existence, session participation, and same-session non-deleted `replyToId` (when provided).
+2. Persists `DirectMessage` with Snowflake ID, `status = "DEFAULT"`, `privateSession` proxy inside `@Transactional`.
+3. Dispatches `CREATE_PRIVATE_MESSAGE` to `/topic/session.{privateSessionId}` (fires `afterCommit()`).
+4. On `afterCommit()`: calls `directMessageRedisDao.saveMessage(privateSessionId, cacheDirectMessage)` (`DIRECT_MESSAGE_DATA` + Lua `ADD_IF_EXISTS_SCRIPT` on `SESSION_MSG_INDEX`).
 
 ### 5.3 Update Direct Message (`UpdateDirectMessageService.updatedDirectMessage`)
-1. Validates session participant and message existence, sets `status = "EDITED"`, `content`, `updatedAt`, saves to MySQL.
+1. Validates non-blank content, session participation, cross-session ownership, sender-only authorship, and non-`DELETED` status; sets `status = "EDITED"`, `content`, `updatedAt`, saves to MySQL.
 2. Dispatches `UPDATE_PRIVATE_MESSAGE` to `/topic/session.{privateSessionId}` (fires `afterCommit()`).
 3. On `afterCommit()`: evicts `DIRECT_MESSAGE_DATA` via `deleteMessageData(directMessageId)`.
 
 ### 5.4 Tombstone Delete (`DeleteDirectMessageService.deletedDirectMessage`)
-1. Validates session participant and message existence.
+1. Validates session participation, cross-session ownership, sender-only authorship, and non-`DELETED` status.
 2. Sets `status = "DELETED"`, `content = "Message have been deleted"`, `updatedAt = now`, saves to MySQL.
 3. Dispatches `DELETED_PRIVATE_MESSAGE` to `/topic/session.{privateSessionId}` (fires `afterCommit()`).
 4. On `afterCommit()`: calls `directMessageRedisDao.deleteMessageData(directMessageId)` only (keeps ID in `SESSION_MSG_INDEX` for Tombstone rendering).
@@ -90,6 +93,6 @@ Base path: `/api/v1/private-sessions/{sessionId}/messages`
 
 ## 7. Known Caveats & Invariants
 
-- **File Attachment Flow & MySQL JSON Format:** DM file attachments (`DM_FILE`, max 50 MB) are uploaded via [PrivateStorageController](../storage/README.md) to `peacock-bucket-private` (`sessions/{sessionId}/{uuid}_{fileName}`), and committed by `MinioWebhookService` invoking `CreateDirectMessageService.createDirectMessage`. `direct_message.content` stores a serialized JSON string in MySQL `TEXT` (e.g. `{"type":"pdf","contentPayload":"reportX.pdf","fileKey":"...","fileName":"reportX.pdf","mimeType":"application/pdf","fileSize":12345}`, escaped in SQL dumps as `'{\"type\":\"pdf\",\"contentPayload\":\"reportX.pdf\",...}'`). Downloads are gated by participant verification.
+- **File Attachment Flow & MySQL JSON Format:** DM file attachments (`DM_FILE`, max 50 MB) are uploaded via [PrivateStorageController](../Storage/README.md) to `peacock-bucket-private` (`sessions/{sessionId}/{uuid}_{fileName}`), and committed by `MinioWebhookService` invoking `CreateDirectMessageService.createDirectMessage`. `direct_message.content` stores a serialized JSON string in MySQL `TEXT` (e.g. `{"type":"pdf","contentPayload":"reportX.pdf","fileKey":"...","fileName":"reportX.pdf","mimeType":"application/pdf","fileSize":12345}`, escaped in SQL dumps as `'{\"type\":\"pdf\",\"contentPayload\":\"reportX.pdf\",...}'`). Downloads are gated by participant verification.
 - Note exact event type spelling on delete: `"DELETED_PRIVATE_MESSAGE"` (past participle `DELETED_`), and Tombstone content string `"Message have been deleted"` (plain text; clients should check `status === "DELETED"` before JSON-parsing).
 - `DirectMessageRepository` intentionally does not filter `status != 'DELETED'` to support Tombstone timelines.

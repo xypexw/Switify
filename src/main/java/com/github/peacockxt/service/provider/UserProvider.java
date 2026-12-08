@@ -30,27 +30,37 @@ public class UserProvider {
             User user = userRepository.getUserByUserId(userId);
             if (user == null) return null;
 
-            CacheUser cacheUser = CacheUser.builder()
-                    .userId(user.getUserId())
-                    .userName(user.getUserName())
-                    .firstName(user.getFirstName())
-                    .lastName(user.getLastName())
-                    .email(user.getEmail())
-                    .password(user.getPassword())
-                    .systemRole(user.getSystemRole())
-                    .config(user.getConfig())
-                    .status(user.getStatus())
-                    .updateAt(user.getUpdateAt())
-                    .createAt(user.getCreateAt())
-                    .createBy(user.getCreateBy())
-                    .updateBy(user.getUpdateBy())
-                    .avatarUrl(user.getAvatarUrl())
-                    .bio(user.getBio())
-                    .build();
+            CacheUser cacheUser = toCacheUser(user);
             userSessionRedisDao.saveUserProfile(user.getUserId(), cacheUser);
             return cacheUser;
         } catch (Exception e) {
             throw new DatabaseException("Failed to query user from database", e);
         }
+    }
+
+    /**
+     * Converts a JPA {@link User} entity into a flat {@link CacheUser} model for Redis storage.
+     */
+    public static CacheUser toCacheUser(User user) {
+        if (user == null) {
+            return null;
+        }
+        return CacheUser.builder()
+                .userId(user.getUserId())
+                .userName(user.getUserName())
+                .firstName(user.getFirstName())
+                .lastName(user.getLastName())
+                .email(user.getEmail())
+                .password(user.getPassword())
+                .systemRole(user.getSystemRole())
+                .config(user.getConfig())
+                .status(user.getStatus())
+                .updateAt(user.getUpdateAt())
+                .createAt(user.getCreateAt())
+                .createBy(user.getCreateBy())
+                .updateBy(user.getUpdateBy())
+                .avatarUrl(user.getAvatarUrl())
+                .bio(user.getBio())
+                .build();
     }
 }

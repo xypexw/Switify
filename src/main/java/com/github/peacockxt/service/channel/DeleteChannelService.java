@@ -49,18 +49,16 @@ public class DeleteChannelService {
             throw new BusinessLogicException("Channel not found");
         }
 
-        // [FIX BUG 4 - Cross-team IDOR & Redis ZSET desync]
-        // Chặn ADMIN Team 1 xóa channel của Team 2 qua URL Team 1 (khiến ZSET Team 2 giữ ID rác).
+        // Cross-team IDOR & Redis ZSET guard: verify channel belongs to the URL teamId
         if (!teamId.equals(channel.getTeamId())) {
             throw new BusinessLogicException("Channel does not belong to this team");
         }
 
-        // Chặn xóa lặp channel đã DELETED để không bắn trùng DELETE_CHANNEL.
+        // Prevent duplicate deletions and redundant DELETE_CHANNEL broadcasts
         if (deletedStatus.equals(channel.getStatus())) {
             throw new BusinessLogicException("Channel is already deleted");
         }
 
-        // [FIX TYPO] Sửa thông báo copy-paste từ "update" -> "delete".
         if ("READER".equals(membership.getRole())) {
             throw new BusinessLogicException("Doesn't have permission to delete channel");
         }

@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | Controllers | `controller/PublicStorageController.java`, `controller/PrivateStorageController.java` | Issuing locked `PostPolicy` + upload ticket; serving public/presigned-GET download URLs |
 | Webhook Ctrl | `controller/MinioWebhookController.java` | Constant-time `Bearer` secret authentication on `POST /api/minio/webhook` |
-| Webhook Service | `service/storage/MinioWebhookService.java` | Atomic `GETDEL` ticket verification, domain service dispatch, junk/failed-upload cleanup |
+| Webhook Service | `service/storage/MinioWebhookService.java` | Atomic `GETDEL` ticket verification, 24h committed-marker idempotent retry guard, malformed percent-encoding handling, domain service dispatch, junk/failed-upload cleanup |
 | DTOs | `dto/response/UploadPolicyResponse.java`, `dto/request/BatchDownloadRequest.java` | Standard S3 Presigned POST response (`{ uploadUrl, fields }`) & batch download request |
 | Uploaders | `infrastructure/storage/PublicStorageUploader.java`, `PrivateStorageUploader.java` | Local HMAC-SHA256 `PostPolicy` generation, presigned GET rewriting, internal `removeObject` |
 | Domain Cleanup | `service/storage/AvatarService.java`, `service/storage/EmojiService.java` | Evicts cache & deletes superseded `avatars/{userId}/*` or `emojis/{teamId}/*` files after commit |
@@ -24,7 +24,7 @@
 | Bucket | Route Prefix (APISIX) | Allowed Types | Allowed MIME | Max Size | Download Mechanism |
 | :--- | :--- | :--- | :--- | :---: | :--- |
 | `peacock-bucket-public` | `/peacock-bucket-public/*` | `USER_AVATAR`, `SERVER_EMOJI` | **Strictly `image/webp` only** | `5 MB` (avatar), `1 MB` (emoji) | Stable public URL (anonymous download) |
-| `peacock-bucket-private` | `/peacock-bucket-private/*` | `MESSAGE_FILE`, `DM_FILE`, `COMMENT_FILE` | Any safe non-XSS MIME *(blocks HTML, JS, SVG)* | `50 MB` | IDOR-checked temporary Presigned `GET` (10 min) |
+| `peacock-bucket-private` | `/peacock-bucket-private/*` | `MESSAGE_FILE`, `DM_FILE`, `COMMENT_FILE` | Any safe non-XSS/non-XML MIME *(strict `type/subtype` regex; blocks HTML, JS, SVG, XML, and all `+xml` variants)* | `50 MB` | IDOR-checked temporary Presigned `GET` (10 min) |
 
 ---
 
@@ -35,7 +35,7 @@
 | Method | Path | Headers | Request / Query | Response |
 | :--- | :--- | :--- | :--- | :--- |
 | `POST` | `/api/v1/public-storage/upload-policy` | `X-User-Id` | `{ "type": "USER_AVATAR" \| "SERVER_EMOJI", "teamId"?, "emojiName"? }` | `200 OK` -> `UploadPolicyResponse` (`{ "uploadUrl": "/peacock-bucket-public", "fields": { ...signed S3 PostPolicy fields } }`) |
-| `GET` | `/api/v1/public-storage/download-url` | `X-User-Id` | `?objectName=avatars/123/uuid.webp` | `200 OK` -> `{ "url": "/peacock-bucket-public/..." }` |
+| `GET` | `/api/v1/public-storage/download-url` | — *(anonymous/public)* | `?objectName=avatars/123/uuid.webp` | `200 OK` -> `{ "url": "/peacock-bucket-public/..." }` |
 
 ### 3.2 Private Storage (`/api/v1/private-storage`)
 
@@ -74,11 +74,18 @@ sequenceDiagram
     M-->>C: 204 No Content
     M->>W: Internal POST /api/minio/webhook (+ Bearer secret)
     W->>R: Atomic GETDEL peacockxt:upload:ticket:{ticketId}
-    alt Missing ticket or bucket/key/type mismatch
-        W->>M: removeObject(actualBucket, objectKey)
-    else Valid ticket
+    alt Missing ticket
+        W->>R: Check peacockxt:upload:ticket:{ticketId}:committed
+        alt Matches actualBucket/objectKey (duplicate webhook retry)
+            W-->>M: Ignore idempotently (preserve committed object)
+        else Invalid / expired / tampered
+            W->>M: removeObject(actualBucket, objectKey)
+        end
+    else Valid ticket & (bucket, key, type) match
+        W->>R: SET peacockxt:upload:ticket:{ticketId}:committed = "{bucket}/{key}" (TTL 24h)
         W->>D: Update MySQL + Redis Cache + RabbitMQ/WS push
         alt Downstream domain failure
+            W->>R: DEL committed marker
             W->>M: removeObject(actualBucket, objectKey)
         end
     end
@@ -108,13 +115,22 @@ When MinIO fires the webhook for `MESSAGE_FILE`, `DM_FILE`, or `COMMENT_FILE`, `
 
 ---
 
-## 6. Download Authorization & Cleanup Guarantees
+## 6. Validation, Download Authorization, Idempotency & Cleanup Guarantees
 
+- **Private Upload Policy Validation (`PrivateStorageController` & `PrivateStorageUploader`):**
+  - **MIME Security:** Strips parameters starting at index `>= 0` (so leading-semicolon smuggling like `";text/html"` becomes `""` and fails), enforces strict `^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$` syntax, and blocks `text/html`, `application/xhtml+xml`, `image/svg+xml`, JavaScript/ECMAScript types, `application/xml`, `text/xml`, and any subtype ending with `+xml`.
+  - **Upfront `replyToId` IDOR Checks:** `DM_FILE` verifies `replyToId` belongs to the same `sessionId`; `COMMENT_FILE` passes `replyToId` + `replyTarget` into `CommentPolicy.validateCreateComment(...)` before issuing the upload ticket.
+  - **Filename Sanitization:** Replaces unsafe characters with `_` and collapses consecutive dots (`\.{2,}` -> `.`, e.g., `"draft..final.pdf"` -> `"draft.final.pdf"`) so benign filenames never trip the `".."` download guard.
+- **Public Download URL Normalization (`PublicStorageUploader.getDownloadUrl`):**
+  - Rejects `null`, blank, `".."`, and `"\\"`, strips all leading slashes (`replaceFirst("^/+", "")`, e.g., `"///a.webp"` -> `"a.webp"`), and rejects slash-only (`"///"`) or consecutive internal slashes (`"a//b.webp"`).
 - **Private Downloads (`PrivateStorageController.validateCanDownloadObject`):**
   Every `objectName` is parsed into `{scopeType}/{scopeId}/{file}` (rejecting `..`, `\`, leading `/`):
   - `channels/{channelId}/...` -> checks `membership.userId == X-User-Id` + `MessagePolicy.validateCanReadMessage(channelId, membershipId)`
   - `sessions/{sessionId}/...` -> checks `userId` is `connectorId` or `receiverId` of `PrivateSession`
   - `posts/{postId}/...` -> checks `CommentPolicy.validateReadComment(userId, post.teamId, membership, post)`
+- **Webhook Idempotency & Resilience (`MinioWebhookService`):**
+  - **Idempotent Retries:** Records `{UPLOAD_TICKET_KEY}:committed = "{bucket}/{objectKey}"` (TTL `24h`) before dispatching to domain services so at-least-once MinIO retries after `GETDEL` do **not** delete already-committed objects (rolled back if domain persistence fails).
+  - **Malformed Key Handling:** Catches `IllegalArgumentException` from `URLDecoder.decode` on invalid percent-encoding (e.g., `"100%ZZ.pdf"`) and skips the bad record cleanly instead of failing the batch with HTTP `500`.
 - **Old-Object Deletion (`AvatarService`, `EmojiService`):**
   - Updating or deleting a user avatar deletes the previous `avatars/{userId}/*` object from MinIO inside `afterCommit()` (seeded root assets like `default_avatar.webp` are never deleted).
   - Soft-deleting a custom emoji deletes its `emojis/{teamId}/*` object from MinIO inside `afterCommit()` (preserving root seeded icons).

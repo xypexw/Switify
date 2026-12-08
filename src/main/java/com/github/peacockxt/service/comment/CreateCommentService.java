@@ -46,10 +46,10 @@ public class CreateCommentService {
         CacheMembership membership = membershipProvider.getMembership(membershipId);
         CachePost post = postProvider.getPost(postId);
 
-        // [FIX BUG 2] Chỉ fetch replyTarget khi người dùng có gửi replyToId để tránh gọi Redis/DB thừa.
+        // Only fetch replyTarget when replyToId is provided to avoid unnecessary Redis/DB lookups
         CacheComment replyTarget = (replyToId != null) ? commentProvider.getComment(replyToId) : null;
 
-        // [FIX BUG 2 & 5] Truyền thêm content, replyToId và replyTarget vào Policy để validate.
+        // Validate permissions, non-blank content, and same-post reply target in policy
         commentPolicy.validateCreateComment(userId, membership, post, content, replyToId, replyTarget);
 
         Comment comment = commentBuilder(userId, postId, content, replyToId);

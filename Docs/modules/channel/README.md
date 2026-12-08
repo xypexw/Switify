@@ -42,11 +42,12 @@ Base path: `/api/v1/teams/{teamId}/channels`
 
 ## 4. Authorization Rules
 
-*(Note: `policy/ChannelPolicy.java` is currently an empty placeholder; checks live inline in the Channel services.)*
+*(Authorization checks live inline in each Channel service.)*
 
-- **Read:** Team exists (`TeamProvider`), membership exists (`MembershipProvider`), `membership.teamId == teamId`, `membership.userId == userId`.
-- **Create:** Membership exists, `membership.userId == userId`, `membership.teamId == teamId`.
-- **Update & Delete:** Membership exists, `membership.userId == userId`, `membership.teamId == teamId`, channel exists, role `!= "READER"`, and caller is either `channel.createBy == userId`, `"OWNER"`, or `"ADMIN"`.
+- **Read (`ReadChannelService`):** Team exists and `status != "DELETED"` (`TeamProvider`), membership exists (`MembershipProvider`), `membership.teamId == teamId`, `membership.userId == userId`.
+- **Create (`CreateChannelService`):** Membership exists, `membership.userId == userId`, `membership.teamId == teamId`, and role `!= "READER"`.
+- **Update (`UpdateChannelService`):** Membership exists, `membership.userId == userId`, `membership.teamId == teamId`, channel exists, `teamId.equals(channel.getTeamId())` (cross-team IDOR guard), `channel.status != "DELETED"` (prevents tombstone resurrection), role `!= "READER"`, and caller is `channel.createBy == userId`, `"OWNER"`, or `"ADMIN"`.
+- **Delete (`DeleteChannelService`):** Membership exists, `membership.userId == userId`, `membership.teamId == teamId`, channel exists, `teamId.equals(channel.getTeamId())` (cross-team IDOR & Redis ZSET sync guard), `channel.status != "DELETED"` (prevents duplicate `DELETE_CHANNEL` broadcasts), role `!= "READER"`, and caller is `channel.createBy == userId`, `"OWNER"`, or `"ADMIN"`.
 
 ---
 
@@ -64,7 +65,7 @@ Base path: `/api/v1/teams/{teamId}/channels`
 4. Builds `ChannelResponse` list skipping any entry with `status == "DELETED"`.
 
 ### 5.2 Create Channel (`CreateChannelService.createChannel`)
-1. Validates membership belongs to `(userId, teamId)`.
+1. Validates membership belongs to `(userId, teamId)` and role `!= "READER"`.
 2. Persists `Channel` with Snowflake ID and `status = "DEFAULT"` in MySQL.
 3. Calls `localEventDispatcher.dispatchToRabbitMQ(CREATE_CHANNEL -> /topic/team.{teamId})`.
 4. On `afterCommit()`:
@@ -72,12 +73,12 @@ Base path: `/api/v1/teams/{teamId}/channels`
    - Calls `teamChannelRedisDao.saveChannelInfo(channelId, cacheChannel)`.
 
 ### 5.3 Update Channel (`UpdateChannelService.updateChannel`)
-1. Validates RBAC/creator permission and updates `name`, `description`, `updateBy`, `updateAt`, `status = "EDITED"` in MySQL.
+1. Validates membership, cross-team ownership (`channel.teamId == teamId`), non-`DELETED` channel status, and RBAC/creator permission; updates `name`, `description`, `updateBy`, `updateAt`, `status = "EDITED"` in MySQL.
 2. Dispatches `UPDATE_CHANNEL` to `/topic/team.{teamId}` (after commit).
 3. On `afterCommit()`: evicts `CHANNEL_INFO` via `deleteChannelInfo(channelId)`.
 
 ### 5.4 Delete Channel (`DeleteChannelService.deleteChannel`)
-1. Validates RBAC/creator permission and sets `status = "DELETED"`, `updateBy`, `updateAt` in MySQL (soft-delete).
+1. Validates membership, cross-team ownership (`channel.teamId == teamId`), non-`DELETED` channel status, and RBAC/creator permission; sets `status = "DELETED"`, `updateBy`, `updateAt` in MySQL (soft-delete).
 2. Dispatches `DELETE_CHANNEL` to `/topic/team.{teamId}` (after commit).
 3. On `afterCommit()` (all via `safeInvalidate`):
    - `teamChannelRedisDao.deleteChannelInfo(channelId)` (`DEL CHANNEL_INFO`)

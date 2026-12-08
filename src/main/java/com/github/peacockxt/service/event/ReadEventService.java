@@ -54,17 +54,16 @@ public class ReadEventService {
     }
 
     /**
-     * Self-contained guard của riêng ReadEventService.
+     * Self-contained access guard for reading team events.
      */
     private void validateReadAccess(Long teamId, Long userId, Long membershipId) {
-        // [FIX BUG 2] Không dùng teamProvider.hasTeam() vì nó bỏ qua status DELETED.
-        // Lấy CacheTeam để kiểm tra cả tồn tại lẫn trạng thái chưa bị xóa mềm.
+        // Fetch CacheTeam directly (instead of hasTeam) so soft-deleted teams are also rejected
         CacheTeam team = teamProvider.getTeam(teamId);
         if (team == null || DELETED_STATUS.equals(team.getStatus())) {
             throw new BusinessLogicException("Team does not exist");
         }
 
-        // [FIX BUG 1] Bắt buộc có thông tin người gọi và thuộc đúng teamId này.
+        // Require authenticated caller belonging to this team
         if (userId == null || membershipId == null) {
             throw new BusinessLogicException("Missing authentication headers");
         }

@@ -1,7 +1,6 @@
 package com.github.peacockxt;
 
 import com.github.peacockxt.infrastructure.constants.RedisKey;
-import jakarta.servlet.ServletException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -12,7 +11,6 @@ import org.springframework.test.web.servlet.MvcResult;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -110,51 +108,74 @@ class AuthControllerTest extends AbstractIntegrationTest {
     }
 
     /**
-     * [BUG REPRO] Demonstrates a username-enumeration oracle and uncaught {@link NullPointerException}
-     * when {@code password} is {@code null} on {@code POST /api/auth/login}.
+     * Verifies null or blank {@code password} returns HTTP {@code 401 Unauthorized} consistently
+     * for both unknown and existing usernames (no NPE crash or username-enumeration oracle).
      *
      * <p><b>Request / Input:</b>
      * 1) {@code POST /api/auth/login} with {@code {"username": "nonexistent.user", "password": null}};
-     * 2) {@code POST /api/auth/login} with {@code {"username": "marcus.chen", "password": null}}.</p>
-     * <p><b>Expected Output (Correct Spec):</b> Both should return {@code 400 Bad Request} or {@code 401 Unauthorized}.</p>
-     * <p><b>Actual Output (BUG):</b> Unknown user returns {@code 401 Unauthorized}, whereas existing user
-     * crashes in {@code Argon2PasswordEncoder.matches} with an uncaught {@code NullPointerException} (HTTP {@code 500}).</p>
+     * 2) {@code POST /api/auth/login} with {@code {"username": "marcus.chen", "password": null}};
+     * 3) {@code POST /api/auth/login} with {@code {"username": "marcus.chen", "password": "   "}}.</p>
+     * <p><b>Expected Output:</b> All three requests return HTTP {@code 401 Unauthorized}.</p>
      */
     @Test
-    void bug_login_nullPasswordOnExistingUser_triggersNullPointerExceptionOracle() throws Exception {
+    void login_nullOrBlankPassword_returns401ConsistentlyWithoutOracle() throws Exception {
         mockMvc.perform(post("/api/auth/login")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"username\":\"nonexistent.user\",\"password\":null}"))
                 .andExpect(status().isUnauthorized());
 
-        assertThatThrownBy(() -> mockMvc.perform(post("/api/auth/login")
-                .contentType(MediaType.APPLICATION_JSON)
-                .content("{\"username\":\"" + SeedData.USERNAME_MARCUS + "\",\"password\":null}")))
-                .isInstanceOf(ServletException.class)
-                .hasCauseInstanceOf(NullPointerException.class);
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"" + SeedData.USERNAME_MARCUS + "\",\"password\":null}"))
+                .andExpect(status().isUnauthorized());
+
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"" + SeedData.USERNAME_MARCUS + "\",\"password\":\"   \"}"))
+                .andExpect(status().isUnauthorized());
     }
 
     /**
-     * [BUG REPRO] Demonstrates that {@code UserLoginService.login} never checks {@code user.status},
-     * allowing {@code BANNED} / {@code DELETED} accounts to log in.
+     * Verifies {@code BANNED} accounts are rejected with HTTP {@code 403 Forbidden}
+     * on both {@code POST /api/auth/login} and {@code POST /api/auth/refresh}.
      *
-     * <p><b>Request / Input:</b> Update seeded user {@code marcus.chen} to {@code status = 'BANNED'},
-     * then send {@code POST /api/auth/login} with valid username and password.</p>
-     * <p><b>Expected Output (Correct Spec):</b> HTTP {@code 403 Forbidden} rejecting non-ACTIVE accounts.</p>
-     * <p><b>Actual Output (BUG):</b> HTTP {@code 200 OK} with valid JWT tokens.</p>
+     * <p><b>Request / Input:</b> Login as {@code marcus.chen} while active to obtain a valid {@code refreshToken},
+     * update {@code user.status = 'BANNED'}, then call {@code POST /api/auth/login} with valid credentials
+     * and {@code POST /api/auth/refresh} with the previously issued {@code refreshToken}.</p>
+     * <p><b>Expected Output:</b> Both {@code /api/auth/login} and {@code /api/auth/refresh} return
+     * HTTP {@code 403 Forbidden}.</p>
      */
     @Test
-    void bug_login_bannedUserAccount_stillSucceedsWith200() throws Exception {
-        jdbcTemplate.update("UPDATE `user` SET status = 'BANNED' WHERE user_id = ?", SeedData.USER_MARCUS_ADMIN);
-
-        mockMvc.perform(post("/api/auth/login")
+    void loginAndRefresh_bannedUserAccount_returns403Forbidden() throws Exception {
+        // 1) Issue a valid refresh token while the user is still active
+        MvcResult loginRes = mockMvc.perform(post("/api/auth/login")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "username", SeedData.USERNAME_MARCUS,
                                 "password", KNOWN_PASSWORD
                         ))))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.accessToken").isNotEmpty());
+                .andReturn();
+        String refreshToken = objectMapper.readTree(loginRes.getResponse().getContentAsString())
+                .get("refreshToken").asText();
+
+        // 2) Ban the user in MySQL
+        jdbcTemplate.update("UPDATE `user` SET status = 'BANNED' WHERE user_id = ?", SeedData.USER_MARCUS_ADMIN);
+
+        // 3) Re-login with valid credentials -> 403 Forbidden
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "username", SeedData.USERNAME_MARCUS,
+                                "password", KNOWN_PASSWORD
+                        ))))
+                .andExpect(status().isForbidden());
+
+        // 4) Refreshing with previously issued token -> 403 Forbidden
+        mockMvc.perform(post("/api/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("refreshToken", refreshToken))))
+                .andExpect(status().isForbidden());
     }
 
     /**
@@ -208,16 +229,16 @@ class AuthControllerTest extends AbstractIntegrationTest {
     }
 
     /**
-     * [BUG REPRO] Demonstrates {@code UserSessionRedisDao.getUserIdByRefreshToken(null)} constructs
-     * the literal Redis key {@code peacockxt:session:refresh_token:null} without null validation.
+     * Verifies null or blank {@code refreshToken} is rejected with HTTP {@code 403 Forbidden}
+     * without querying the literal Redis key {@code peacockxt:session:refresh_token:null}.
      *
-     * <p><b>Request / Input:</b> Seed Redis key {@code peacockxt:session:refresh_token:null = "7650000000001"}
-     * and call {@code POST /api/auth/refresh} with {@code {"refreshToken": null}}.</p>
-     * <p><b>Expected Output (Correct Spec):</b> HTTP {@code 400 Bad Request} or {@code 403 Forbidden}.</p>
-     * <p><b>Actual Output (BUG):</b> HTTP {@code 200 OK} minting a real access token for Marcus.</p>
+     * <p><b>Request / Input:</b> Seed Redis key {@code peacockxt:session:refresh_token:null = "7650000000001"},
+     * then call {@code POST /api/auth/refresh} with {@code {"refreshToken": null}} and
+     * {@code {"refreshToken": "   "}}.</p>
+     * <p><b>Expected Output:</b> Both requests return HTTP {@code 403 Forbidden}.</p>
      */
     @Test
-    void bug_refresh_nullRefreshToken_queriesLiteralNullRedisKey() throws Exception {
+    void refresh_nullOrBlankRefreshToken_returns403AndIgnoresLiteralNullRedisKey() throws Exception {
         stringRedisTemplate.opsForValue().set(
                 "peacockxt:session:refresh_token:null",
                 String.valueOf(SeedData.USER_MARCUS_ADMIN)
@@ -226,8 +247,12 @@ class AuthControllerTest extends AbstractIntegrationTest {
         mockMvc.perform(post("/api/auth/refresh")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"refreshToken\":null}"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.accessToken").isNotEmpty());
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(post("/api/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"refreshToken\":\"   \"}"))
+                .andExpect(status().isForbidden());
     }
 
     /**

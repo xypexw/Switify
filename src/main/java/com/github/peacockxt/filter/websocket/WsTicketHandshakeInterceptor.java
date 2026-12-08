@@ -136,7 +136,8 @@ public class WsTicketHandshakeInterceptor implements HandshakeInterceptor {
             case CHANNEL -> securityService.channelAuthorized(userId, targetId);
             case POST -> securityService.postAuthorized(userId, targetId);
             case PRIVATE_SESSION -> securityService.privateSessionAuthorized(userId, targetId);
-            case USER -> true;
+            // Verify the user exists via WebSocketSecurityService rather than allowing USER unconditionally
+            case USER -> securityService.userAuthorized(userId);
         };
     }
 

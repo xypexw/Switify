@@ -1,6 +1,8 @@
 package com.github.peacockxt.controller;
 
 import com.github.peacockxt.infrastructure.constants.RedisKey;
+import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.service.provider.UserProvider;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -19,6 +21,7 @@ import java.util.UUID;
 public class WsTicketController {
 
     private final StringRedisTemplate redisTemplate;
+    private final UserProvider userProvider;
 
     public record WsTicketResponse(String ticket, long expiresInSeconds) {}
 
@@ -26,6 +29,11 @@ public class WsTicketController {
     public ResponseEntity<WsTicketResponse> issueTicket(
             @RequestHeader("X-User-Id") Long userId
     ) {
+        // Reject non-positive or non-existent userId before issuing a ticket and writing to Redis
+        if (userId == null || userId <= 0 || !userProvider.hasUser(userId)) {
+            throw new BusinessLogicException("User does not exist");
+        }
+
         String ticket = UUID.randomUUID().toString();
         String redisKey = RedisKey.WS_TICKET.build(ticket);
 

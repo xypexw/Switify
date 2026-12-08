@@ -49,13 +49,12 @@ public class UpdateChannelService {
         if (channel == null) {
             throw new BusinessLogicException("Channel not found");
         }
-        // [FIX BUG 2 - Cross-team IDOR] Ràng buộc channel phải thuộc đúng teamId trên URL,
-        // tránh ADMIN Team 1 sửa nhầm channel Team 2 và bắn event sang topic Team 1.
+        // Cross-team IDOR guard: ensure channel belongs to the URL teamId to avoid cross-team edits and misrouted events
         if (!teamId.equals(channel.getTeamId())) {
             throw new BusinessLogicException("Channel does not belong to this team");
         }
 
-        // [FIX BUG 3 - Tombstone resurrection] Cấm sửa channel đã bị xóa mềm.
+        // Prevent tombstone resurrection on soft-deleted channels
         if (deletedStatus.equals(channel.getStatus())) {
             throw new BusinessLogicException("Cannot update a deleted channel");
         }

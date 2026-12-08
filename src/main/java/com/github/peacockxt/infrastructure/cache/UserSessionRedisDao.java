@@ -7,6 +7,13 @@ import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 
 @Component
@@ -16,6 +23,7 @@ public class UserSessionRedisDao {
     private final RedisTemplate<String, CacheUser> userRedisTemplate;
     private final RedisTemplate<String, Long> userIdRedisTemplate;
     private final RedisTemplate<String, String> stringRedisTemplate;
+    private final RedisBatch redisBatch;
     private final RedisOperationGuard redisGuard;
 
     private Duration addJitter(Duration baseTtl) {
@@ -80,6 +88,35 @@ public class UserSessionRedisDao {
                 null,
                 "getUserProfile: userId=" + userId
         );
+    }
+
+    public List<CacheUser> getUserProfileBatch(List<Long> userIds) {
+        if (userIds == null || userIds.isEmpty()) return Collections.emptyList();
+        return redisGuard.safeRead(() -> {
+            List<String> keys = new ArrayList<>(userIds.size());
+            for (Long userId : userIds) {
+                keys.add(RedisKey.USER_PROFILE.build(userId));
+            }
+            List<CacheUser> cached = userRedisTemplate.opsForValue().multiGet(keys);
+            return cached == null ? Collections.emptyList() : cached;
+        }, Collections.emptyList(), "getUserProfileBatch: size=" + userIds.size());
+    }
+
+    public void saveUserProfileBatch(List<CacheUser> users) {
+        if (users == null || users.isEmpty()) return;
+        redisGuard.safeWrite(() -> {
+            Map<String, CacheUser> profileMap = new HashMap<>(users.size());
+            for (CacheUser user : users) {
+                if (user != null && user.getUserId() != null) {
+                    profileMap.put(RedisKey.USER_PROFILE.build(user.getUserId()), user);
+                }
+            }
+            redisBatch.multiSetWithTtl(
+                    userRedisTemplate,
+                    profileMap,
+                    addJitter(RedisKey.USER_PROFILE.getTtl())
+            );
+        }, "saveUserProfileBatch: size=" + users.size());
     }
 
     public void deleteUserProfile(Long userId) {
@@ -155,5 +192,27 @@ public class UserSessionRedisDao {
                 false,
                 "isUserOnline: userId=" + userId
         ));
+    }
+
+    public Set<Long> getOnlineUserIdsBatch(List<Long> userIds) {
+        if (userIds == null || userIds.isEmpty()) return Collections.emptySet();
+        return redisGuard.safeRead(() -> {
+            List<String> keys = new ArrayList<>(userIds.size());
+            for (Long userId : userIds) {
+                keys.add(RedisKey.USER_ONLINE.build(userId));
+            }
+            List<String> values = stringRedisTemplate.opsForValue().multiGet(keys);
+            if (values == null || values.isEmpty()) {
+                return Collections.emptySet();
+            }
+            Set<Long> onlineIds = new HashSet<>();
+            int limit = Math.min(userIds.size(), values.size());
+            for (int i = 0; i < limit; i++) {
+                if (values.get(i) != null) {
+                    onlineIds.add(userIds.get(i));
+                }
+            }
+            return onlineIds;
+        }, Collections.emptySet(), "getOnlineUserIdsBatch: size=" + userIds.size());
     }
 }

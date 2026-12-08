@@ -22,9 +22,10 @@ info:
       2. **`EventPayload` is an exception:** It lacks `ToStringSerializer` and `@JsonInclude(NON_NULL)`, so
          `eventId`, `createBy`, and `teamId` serialize as JSON integers (64-bit `Long`, beware JS 53-bit `Number` precision)
          and unset fields serialize as explicit `null`.
-      3. `JacksonConfig` uses `new ObjectMapper()` + `JavaTimeModule()` without disabling `WRITE_DATES_AS_TIMESTAMPS`,
-         so `Instant` (`SocketEvent.timestamp`) and `LocalDateTime` fields follow Jackson's numeric timestamp/array defaults
-         unless overridden in environment configuration.
+      3. `JacksonConfig` registers `BlackbirdModule` and `JavaTimeModule` and disables
+         `SerializationFeature.WRITE_DATES_AS_TIMESTAMPS`, so `Instant` (`SocketEvent.timestamp`) and
+         `LocalDateTime` fields serialize as ISO-8601 strings (e.g., `"2026-12-05T10:30:00Z"` and
+         `"2026-12-05T17:30:00"`).
 
 servers:
   gatewayWs:
@@ -257,7 +258,7 @@ components:
         - name: createTeamExample
           payload:
             eventType: CREATE_TEAM
-            timestamp: 1733156611.123456
+            timestamp: "2026-12-05T10:30:00.123456Z"
             data:
               teamId: "7650000000011"
               name: Phoenix Engineering
@@ -267,8 +268,8 @@ components:
 
     UpdateTeamEvent:
       name: UPDATE_TEAM
-      title: Team Updated (Not Yet Dispatched)
-      summary: Defined in `UpdateTeamService.internalEventBuilder`, currently NOT dispatched via `LocalEventDispatcher`
+      title: Team Updated
+      summary: Published by `UpdateTeamService` to `/topic/team.{teamId}` after committing team metadata updates
       payload:
         type: object
         required: [eventType, timestamp, data]
@@ -280,11 +281,22 @@ components:
             $ref: "#/components/schemas/SocketTimestamp"
           data:
             $ref: "#/components/schemas/TeamPayload"
+      examples:
+        - name: updateTeamExample
+          payload:
+            eventType: UPDATE_TEAM
+            timestamp: "2026-12-05T10:31:00Z"
+            data:
+              teamId: "7650000000011"
+              name: Phoenix Engineering
+              description: Updated core backend description
+              status: UPDATED
+              type: ENGINEERING
 
     DeleteTeamEvent:
       name: DELETE_TEAM
-      title: Team Deleted (Not Yet Dispatched)
-      summary: Defined in `DeleteTeamService.internalEventBuilder`, currently NOT dispatched via `LocalEventDispatcher`
+      title: Team Deleted
+      summary: Published by `DeleteTeamService` to `/topic/team.{teamId}` after soft-deleting the team (`teamId` and `status="DELETED"` populated)
       payload:
         type: object
         required: [eventType, timestamp, data]
@@ -296,6 +308,14 @@ components:
             $ref: "#/components/schemas/SocketTimestamp"
           data:
             $ref: "#/components/schemas/TeamPayload"
+      examples:
+        - name: deleteTeamExample
+          payload:
+            eventType: DELETE_TEAM
+            timestamp: "2026-12-05T10:32:00Z"
+            data:
+              teamId: "7650000000011"
+              status: DELETED
 
     # ---- CHANNEL EVENTS ----
     CreateChannelEvent:
@@ -317,14 +337,14 @@ components:
         - name: createChannelExample
           payload:
             eventType: CREATE_CHANNEL
-            timestamp: 1733156611.123456
+            timestamp: "2026-12-05T10:30:11.123456Z"
             data:
               channelId: "7650002000090"
               name: backend-alerts
               description: Production alerts
               status: DEFAULT
               teamId: "7650000000001"
-              createAt: [2026, 12, 2, 16, 20, 0]
+              createAt: "2026-12-05T17:30:11"
 
     UpdateChannelEvent:
       name: UPDATE_CHANNEL
@@ -345,7 +365,7 @@ components:
         - name: updateChannelExample
           payload:
             eventType: UPDATE_CHANNEL
-            timestamp: 1733156615.0
+            timestamp: "2026-12-05T10:30:15Z"
             data:
               channelId: "7650002000090"
               name: backend-incidents
@@ -372,7 +392,7 @@ components:
         - name: deleteChannelExample
           payload:
             eventType: DELETE_CHANNEL
-            timestamp: 1733156620.0
+            timestamp: "2026-12-05T10:30:20Z"
             data:
               channelId: "7650002000090"
               status: DELETED
@@ -398,14 +418,14 @@ components:
         - name: createPostExample
           payload:
             eventType: CREATE_POST
-            timestamp: 1733156630.0
+            timestamp: "2026-12-05T10:30:30Z"
             data:
               postId: "7650004000090"
               title: RFC Redis CacheModels
               description: Decoupling cache POJOs from Hibernate entities
               status: DEFAULT
-              createAt: [2026, 12, 2, 16, 23, 0]
-              updateAt: [2026, 12, 2, 16, 23, 0]
+              createAt: "2026-12-05T17:30:30"
+              updateAt: "2026-12-05T17:30:30"
               createBy: "7650000000002"
               updateBy: "7650000000002"
               teamId: "7650000000001"
@@ -445,7 +465,7 @@ components:
         - name: deletePostExample
           payload:
             eventType: DELETE_POST
-            timestamp: 1733156640.0
+            timestamp: "2026-12-05T10:30:40Z"
             data:
               postId: "7650004000090"
               teamId: "7650000000001"
@@ -503,7 +523,7 @@ components:
         - name: createEmojiExample
           payload:
             eventType: CREATE_EMOJI
-            timestamp: 1733156650.0
+            timestamp: "2026-12-05T10:30:50Z"
             data:
               emojiId: "7650007000055"
               imageUrl: "emojis/7650000000001/9b1deb4d.webp"
@@ -528,7 +548,7 @@ components:
         - name: deleteEmojiExample
           payload:
             eventType: DELETE_EMOJI
-            timestamp: 1733156655.0
+            timestamp: "2026-12-05T10:30:55Z"
             data:
               emojiId: "7650007000055"
               status: DELETED
@@ -553,25 +573,25 @@ components:
         - name: createTextMessage
           payload:
             eventType: CREATE_MESSAGE
-            timestamp: 1733156660.0
+            timestamp: "2026-12-05T10:31:00Z"
             data:
               messageId: "7650003000501"
               content: '{"type":"text","contentPayload":"Hello team!"}'
               senderId: "7650000000002"
-              createAt: [2026, 12, 2, 16, 24, 20]
-              updateAt: [2026, 12, 2, 16, 24, 20]
+              createAt: "2026-12-05T17:31:00"
+              updateAt: "2026-12-05T17:31:00"
               status: DEFAULT
               channelId: "7650002000001"
         - name: createFileMessageWebhook
           payload:
             eventType: CREATE_MESSAGE
-            timestamp: 1733156662.0
+            timestamp: "2026-12-05T10:31:02Z"
             data:
               messageId: "7650003000502"
               content: '{"type":"pdf","contentPayload":"reportX.pdf","fileKey":"channels/7650002000001/uuid_reportX.pdf","fileName":"reportX.pdf","mimeType":"application/pdf","fileSize":245812}'
               senderId: "7650000000002"
-              createAt: [2026, 12, 2, 16, 24, 22]
-              updateAt: [2026, 12, 2, 16, 24, 22]
+              createAt: "2026-12-05T17:31:02"
+              updateAt: "2026-12-05T17:31:02"
               status: DEFAULT
               channelId: "7650002000001"
 
@@ -610,7 +630,7 @@ components:
         - name: deleteMessageTombstone
           payload:
             eventType: DELETE_MESSAGE
-            timestamp: 1733156670.0
+            timestamp: "2026-12-05T10:31:10Z"
             data:
               messageId: "7650003000501"
               channelId: "7650002000001"
@@ -720,12 +740,12 @@ components:
         - name: deletedDmTombstone
           payload:
             eventType: DELETED_PRIVATE_MESSAGE
-            timestamp: 1733156680.0
+            timestamp: "2026-12-05T10:31:20Z"
             data:
               messageId: "7650009000201"
               content: Message have been deleted
               status: DELETED
-              updatedAt: [2026, 12, 2, 16, 24, 40]
+              updatedAt: "2026-12-05T17:31:20"
 
     # ---- RESERVED USER EVENT ----
     ReservedUserNotification:
@@ -747,23 +767,17 @@ components:
   schemas:
     SocketTimestamp:
       description: |
-        `java.time.Instant` from `SocketEvent.timestamp`. Serializes via Jackson `JavaTimeModule`
-        (numeric epoch seconds with nanoseconds by default in `JacksonConfig`, or ISO-8601 string if overridden).
-      oneOf:
-        - type: number
-        - type: string
-          format: date-time
+        `java.time.Instant` from `SocketEvent.timestamp`. Serializes as an ISO-8601 UTC string
+        because `JacksonConfig` disables `SerializationFeature.WRITE_DATES_AS_TIMESTAMPS`.
+      type: string
+      format: date-time
 
     LocalDateTimeValue:
       description: |
-        `java.time.LocalDateTime` serialized via Jackson `JavaTimeModule` (JSON integer array
-        `[yyyy,MM,dd,HH,mm,ss,nanos]` by default in `JacksonConfig`, or ISO-8601 string if configured).
-      oneOf:
-        - type: array
-          items:
-            type: integer
-        - type: string
-          format: date-time
+        `java.time.LocalDateTime` serialized via Jackson `JavaTimeModule` as an ISO-8601 local date-time
+        string (`yyyy-MM-dd'T'HH:mm:ss[.nnnnnnnnn]`) because `JacksonConfig` disables `WRITE_DATES_AS_TIMESTAMPS`.
+      type: string
+      format: date-time
 
     TeamPayload:
       type: object

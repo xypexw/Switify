@@ -106,7 +106,7 @@ public class PrivateStorageController {
                 if (session == null || (!userId.equals(session.getConnectorId()) && !userId.equals(session.getReceiverId()))) {
                     throw new BusinessLogicException("User does not belong to this private session");
                 }
-                // [FIX BUG 3 - Chặn đường vòng upload file] Xác thực replyToId thuộc cùng session.
+                // Verify replyToId belongs to the same private session to block cross-session file upload bypass
                 if (request.replyToId() != null) {
                     CacheDirectMessage replyTarget = directMessageProvider.getMessage(request.replyToId());
                     if (replyTarget == null || !request.sessionId().equals(replyTarget.getSessionId())) {
@@ -121,7 +121,7 @@ public class PrivateStorageController {
                 }
                 CacheMembership membership = membershipProvider.getMembership(membershipId);
                 CachePost post = postProvider.getPost(request.postId());
-                // [FIX BUG 2 - Chặn đường vòng upload file] Kiểm tra replyToId ngay khi cấp upload ticket.
+                // Validate replyToId upfront when issuing the upload ticket to prevent cross-post bypass
                 CacheComment replyTarget = null;
                 if(request.replyToId() != null) {
                     replyTarget = commentProvider.getComment(request.replyToId());
@@ -270,8 +270,8 @@ public class PrivateStorageController {
             throw new BusinessLogicException("Invalid fileName");
         }
 
-        // [FIX BUG 2] Làm sạch ký tự lạ rồi gộp các dấu chấm liên tiếp (vd: "draft..final.pdf" -> "draft.final.pdf")
-        // để vừa chấp nhận tên file hợp lệ, vừa không vướng check objectName.contains("..") ở API download.
+        // Sanitize unsupported characters and collapse consecutive dots (e.g., "draft..final.pdf" -> "draft.final.pdf")
+        // so benign filenames are accepted without tripping the ".." path-traversal check on download.
         String cleaned = normalized.replaceAll("[^A-Za-z0-9._-]", "_")
                 .replaceAll("\\.{2,}", ".");
 

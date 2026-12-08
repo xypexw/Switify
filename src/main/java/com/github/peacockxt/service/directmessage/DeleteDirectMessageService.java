@@ -47,17 +47,17 @@ public class DeleteDirectMessageService {
             throw new BusinessLogicException("message not found");
         }
 
-        // [FIX BUG 4 - Cross-session IDOR] Chặn dùng session 1 trên URL để xóa tin nhắn thuộc session 2.
+        // Cross-session IDOR guard: verify the message belongs to the URL path sessionId
         if (!privateSessionId.equals(message.getSessionId())) {
             throw new BusinessLogicException("Message does not belong to this session");
         }
 
-        // [FIX BUG 4 - Ownership] Chỉ người gửi mới có quyền xóa tin nhắn của chính mình trong DM.
+        // Ownership guard: only the original sender can delete their direct message
         if (!currentUserId.equals(message.getSenderId())) {
             throw new BusinessLogicException("Only the sender can delete this message");
         }
 
-        // Tránh xóa lặp và bắn event thừa lên RabbitMQ.
+        // Prevent duplicate deletions and redundant RabbitMQ broadcasts
         if (DELETED_STATUS.equals(message.getStatus())) {
             throw new BusinessLogicException("Message is already deleted");
         }

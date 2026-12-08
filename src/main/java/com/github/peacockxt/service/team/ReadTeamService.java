@@ -27,7 +27,7 @@ public class ReadTeamService {
     private final MembershipProvider membershipProvider;
 
     public List<TeamResponse> getTeamForBulkAPI(Long userId, List<Long> teamIds) {
-        // [FIX IDOR - Auth] Bắt buộc định danh người gọi trước khi đọc bất kỳ team nào.
+        // Require authenticated caller before reading any team metadata
         if (userId == null || !userProvider.hasUser(userId)) {
             throw new BusinessLogicException("User authentication is required");
         }
@@ -38,10 +38,8 @@ public class ReadTeamService {
             throw new BusinessLogicException("Maximum " + MAX_BULK_TEAMS + " teamIds per request");
         }
 
-        // [FIX IDOR - Scope] Chỉ giữ lại các teamId mà userId thực sự thuộc về.
-
+        // Scope filter: retain only non-null, deduplicated teamIds that the caller actually belongs to
         List<Long> uniqueIds = new ArrayList<>();
-        // Lọc Duplicate và Null
         for (Long id : new LinkedHashSet<>(teamIds)) {
             if (id != null && membershipProvider.getMembershipByUserAndTeam(userId, id) != null) {
                 uniqueIds.add(id);
@@ -72,7 +70,7 @@ public class ReadTeamService {
             List<Team> teamsFromDatabase = teamRepository.getTeamsByTeamIds(missingIds);
             List<CacheTeam> toCache = new ArrayList<>(teamsFromDatabase.size());
             for (Team entity : teamsFromDatabase) {
-                // [FIX CACHE POLLUTION] Tuyệt đối không ghi team đã DELETED vào Redis.
+                // Avoid cache pollution: never write soft-deleted teams into Redis
                 if (DELETED_STATUS.equals(entity.getStatus())) {
                     continue;
                 }

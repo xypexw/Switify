@@ -68,7 +68,7 @@ public class ReadMessageService {
         Map<Long, CacheMessage> messagePool = new HashMap<>(messageIds.size());
         if (cached != null) {
             for (CacheMessage m : cached) {
-                // [FIX] Chặn leak cache nếu trong DB/Redis đã lỡ có replyToId trỏ sang channel khác
+                // Defense-in-depth: prevent cross-channel cache leaks if a replyToId references another channel
                 if (m != null && Objects.equals(channelId, m.getChannelId()) ) {
                     messagePool.put(m.getMessageId(), m);
                 }

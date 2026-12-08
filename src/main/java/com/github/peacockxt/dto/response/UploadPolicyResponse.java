@@ -2,12 +2,13 @@ package com.github.peacockxt.dto.response;
 import java.util.Map;
 
 /**
- * Đại diện cho response của S3 Presigned POST.
+ * Standard S3 Presigned POST upload policy response.
  * <p>
- * Tách riêng đích upload ({@code uploadUrl}) khỏi tập hợp các trường dữ liệu ({@code fields})
- * đã được ký trong {@code PostPolicy}, cho phép client gửi trực tiếp toàn bộ form fields lên S3.
+ * Separates the target endpoint ({@code uploadUrl}) from the signed S3 {@code PostPolicy}
+ * form fields ({@code fields}) so clients can forward all entries in {@code fields} verbatim
+ * as {@code multipart/form-data} directly to S3/MinIO without triggering {@code 403 Extra input fields}.
  *
- * <p>Ví dụ cấu trúc JSON trả về:
+ * <p>Example JSON payload:
  * <pre>{@code
  * {
  *   "uploadUrl": "/peacock-bucket-public",

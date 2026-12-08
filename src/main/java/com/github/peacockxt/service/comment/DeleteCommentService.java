@@ -39,7 +39,6 @@ public class DeleteCommentService {
     private final String EVENT_NAME = "DELETE_COMMENT";
 
     @Transactional
-    // [FIX BUG 4] Thêm tham số postId lấy từ @PathVariable ở CommentController.
     public void deleteComment(Long userId, Long membershipId, Long postId, Long commentId) {
 
         Comment comment = commentRepository.getCommentByCommentId(commentId);
@@ -47,7 +46,7 @@ public class DeleteCommentService {
         CacheMembership membership = membershipProvider.getMembership(membershipId);
         boolean isAdmin = (membership != null) && teamPermission.isTeamAdmin(membershipId, userId);
 
-        // [FIX BUG 4] Validate tập trung tại Policy (chặn postId không tồn tại hoặc sai post).
+        // Centralize validation in CommentPolicy (checks post existence, cross-post ownership, and role/creator rights)
         commentPolicy.validateDeleteComment(userId, membership, post, comment, isAdmin);
 
 

@@ -151,14 +151,12 @@ public class ReadDirectMessageService {
             directMessageResponse.setStatus(directMessage.getStatus());
             directMessageResponse.setContent(directMessage.getContent());
 
-            // [FIX BUG 1] Map createAt sang DTO (theo test jsonPath "$[0].createAt" thì setter là setCreateAt).
             directMessageResponse.setCreateAt(directMessage.getCreateAt());
 
             if (directMessage.getReplyToId() != null && replyMessages.containsKey(directMessage.getReplyToId())) {
                 CacheDirectMessage replyMessage = replyMessages.get(directMessage.getReplyToId());
 
-                // [FIX BUG 3 - Defense-in-depth] Chốt chặn tầng đọc:
-                // chỉ trả về reply nếu tin nhắn gốc thuộc ĐÚNG sessionId này.
+                // Defense-in-depth read guard: only expose reply metadata when the parent belongs to this sessionId
                 if (sessionId.equals(replyMessage.getSessionId())) {
                     directMessageResponse.setReplyToId(directMessage.getReplyToId().toString());
                     directMessageResponse.setReplyContent(replyMessage.getContent());

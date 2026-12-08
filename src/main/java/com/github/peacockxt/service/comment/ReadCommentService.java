@@ -155,8 +155,7 @@ public class ReadCommentService {
 
             if (comment.getReplyToId() != null && replyMap.containsKey(comment.getReplyToId())) {
                 CacheComment replyComment = replyMap.get(comment.getReplyToId());
-                // [FIX BUG 2 - Defense-in-depth] Chốt chặn tầng đọc: chỉ trả về nội dung reply
-                // nếu comment gốc thuộc đúng postId này, tuyệt đối không leak dữ liệu post/team khác.
+                // Defense-in-depth read guard: only populate reply metadata when the parent comment belongs to this postId
                 if (postId.equals(replyComment.getPostId())) {
                     response.setReplyToId(replyComment.getCommentId().toString());
                     response.setReplyContent(replyComment.getContent());

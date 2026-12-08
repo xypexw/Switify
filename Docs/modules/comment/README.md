@@ -10,7 +10,7 @@
 | :--- | :--- | :--- |
 | Controller | `controller/CommentController.java` | `/api/v1/posts/{postId}/comments` endpoints |
 | Services | `service/comment/CreateCommentService.java`, `ReadCommentService.java`, `UpdateCommentService.java`, `DeleteCommentService.java` | Use-case flows |
-| Policy | `policy/CommentPolicy.java` | Post active check, membership/team/user cross-checks, `READER` block, creator check |
+| Policy | `policy/CommentPolicy.java` | Post active check, membership/team/user cross-checks, non-blank content, cross-post `postId` & `replyToId` IDOR guards, `READER` block, creator/admin rules |
 | Providers | `PostProvider`, `MembershipProvider`, `TeamPermission`, `CommentProvider` | Cached parent lookups & admin checks |
 | Cache DAO | `infrastructure/cache/CommentRedisDao.java` | `POST_COMMENT_INDEX` ZSET + `COMMENT_DATA` |
 | Cache Model | `infrastructure/cache/models/CacheComment.java` | 1:1 flat mirror of `comment` table |
@@ -43,10 +43,14 @@ Base path: `/api/v1/posts/{postId}/comments`
 
 ## 4. Authorization & Policy Rules
 
+All checks are centralized in `CommentPolicy`:
+
 - **Read (`CommentPolicy.validateReadComment`):** Post & membership exist, `post.status != "DELETED"`, `membership.teamId == teamId`, `membership.userId == userId`, `post.teamId == teamId`.
-- **Create (`CommentPolicy.validateCreateComment`):** Membership & post exist, `post.status != "DELETED"`, `membership.userId == userId`, `membership.teamId == post.teamId`, role `!= "READER"`.
-- **Update (`CommentPolicy.validateUpdateComment`):** Comment exists & not `DELETED`, post active, membership matches user & post's team, role `!= "READER"`, and `comment.createBy == userId` (creator only).
-- **Delete (`DeleteCommentService` inline):** Comment exists & not already `DELETED`, post active, membership matches user & post's team, role `!= "READER"`, and caller is `comment.createBy == userId || teamPermission.isTeamAdmin(membershipId, userId)`.
+- **Create (`CommentPolicy.validateCreateComment`):**
+  - 6-arg overload (`CreateCommentService`): rejects null/blank `content` (`400`), then delegates to the 5-arg overload.
+  - 5-arg overload (also called upfront by `PrivateStorageController` for `COMMENT_FILE` upload tickets): membership & post exist, `post.status != "DELETED"`, `membership.userId == userId`, `membership.teamId == post.teamId`, role `!= "READER"`; when `replyToId != null`, verifies `replyTarget` exists, `replyTarget.postId == post.postId` (blocks cross-post/cross-team reply IDOR), and `replyTarget.status != "DELETED"`.
+- **Update (`CommentPolicy.validateUpdateComment`):** Rejects null/blank `newContent`, verifies comment exists & not `DELETED`, post exists & active, `post.postId == comment.postId` (blocks cross-post edits & misrouted `UPDATE_COMMENT`), membership matches user & post's team, role `!= "READER"`, and `comment.createBy == userId` (creator only).
+- **Delete (`CommentPolicy.validateDeleteComment`):** Verifies comment exists & not already `DELETED`, URL path `postId` resolves to an active non-`DELETED` post, `post.postId == comment.postId` (blocks cross-post deletes), membership matches user & post's team, role `!= "READER"`, and caller is `comment.createBy == userId || teamPermission.isTeamAdmin(membershipId, userId)`.
 
 ---
 
@@ -61,12 +65,12 @@ Base path: `/api/v1/posts/{postId}/comments`
    - Miss & `cursorId != null`: queries MySQL `50` IDs `< cursorId` without mutating ZSET.
 3. **Hydration (`getCommentInfo`):** `getCommentsBatch` -> Map pool -> MySQL `getCommentByCommentIdIn` -> `saveCommentBatch`.
 4. **Reply hydration:** Deduplicates `replyToId`s into `replyIds` and runs `getCommentInfo(replyIds)`.
-5. Builds `List<CommentResponse>`: skips top-level comments where `status == "DELETED"`, while still populating `replyContent` from `replyMap` (so replies to a deleted parent resolve to `"COMMENT HAS BEEN DELETED"`).
+5. Builds `List<CommentResponse>`: skips top-level comments where `status == "DELETED"`, and applies a defense-in-depth read guard populating `replyToId`/`replyContent`/`replierId` **only** when `postId.equals(replyComment.getPostId())` (while preserving `"COMMENT HAS BEEN DELETED"` for deleted same-post parents).
 
 ### 5.2 Create / Update / Delete Comment
-- **Create (`CreateCommentService`):** Persists `Comment(status="DEFAULT")` -> dispatches `CREATE_COMMENT` to `/topic/post.{postId}` -> `afterCommit()` calls `commentRedisDao.saveComment(postId, cacheComment)` (`COMMENT_DATA` + Lua `ADD_IF_EXISTS_SCRIPT` on `POST_COMMENT_INDEX`).
-- **Update (`UpdateCommentService`):** Updates `content`, `status="EDITED"`, `updateAt`, `updateBy` -> dispatches `UPDATE_COMMENT` to `/topic/post.{postId}` -> `afterCommit()` calls `commentRedisDao.deleteCommentData(commentId)`.
-- **Delete (`DeleteCommentService`):** Sets `content="COMMENT HAS BEEN DELETED"`, `status="DELETED"`, `updateAt`, `updateBy` -> dispatches `DELETE_COMMENT` to `/topic/post.{postId}` -> `afterCommit()` calls `deleteCommentData(commentId)` and `deleteCommentIndex(postId, commentId)` (`ZREM`).
+- **Create (`CreateCommentService`):** Fetches `replyTarget` only when `replyToId != null` -> validates via `CommentPolicy.validateCreateComment` -> persists `Comment(status="DEFAULT")` -> dispatches `CREATE_COMMENT` to `/topic/post.{postId}` -> `afterCommit()` calls `commentRedisDao.saveComment(postId, cacheComment)` (`COMMENT_DATA` + Lua `ADD_IF_EXISTS_SCRIPT` on `POST_COMMENT_INDEX`).
+- **Update (`UpdateCommentService`):** Validates via `CommentPolicy.validateUpdateComment` -> updates `content`, `status="EDITED"`, `updateAt`, `updateBy` -> dispatches `UPDATE_COMMENT` to `/topic/post.{postId}` -> `afterCommit()` calls `commentRedisDao.deleteCommentData(commentId)`.
+- **Delete (`DeleteCommentService`):** Validates via `CommentPolicy.validateDeleteComment` (using URL path `postId`) -> sets `content="COMMENT HAS BEEN DELETED"`, `status="DELETED"`, `updateAt`, `updateBy` -> dispatches `DELETE_COMMENT` to `/topic/post.{postId}` -> `afterCommit()` calls `deleteCommentData(commentId)` and `deleteCommentIndex(postId, commentId)` (`ZREM`).
 
 ---
 
@@ -82,4 +86,4 @@ Base path: `/api/v1/posts/{postId}/comments`
 
 ## 7. File Attachment Flow & MySQL `content` Format
 
-Comment attachments (`COMMENT_FILE`, max 50 MB) are uploaded via [PrivateStorageController](../storage/README.md) to `peacock-bucket-private` (`posts/{postId}/{uuid}_{fileName}`), and committed by `MinioWebhookService` invoking `CreateCommentService.createComment`. `comment.content` stores a serialized JSON string inside the MySQL `TEXT` column — e.g. `{"type":"pdf","contentPayload":"reportX.pdf","fileKey":"posts/...","fileName":"reportX.pdf","mimeType":"application/pdf","fileSize":12345}` (escaped in SQL dumps as `'{\"type\":\"pdf\",\"contentPayload\":\"reportX.pdf\",...}'`). Downloads require `X-User-Id` and `X-Membership-Id` passing `CommentPolicy.validateReadComment`.
+Comment attachments (`COMMENT_FILE`, max 50 MB) are uploaded via [PrivateStorageController](../Storage/README.md) to `peacock-bucket-private` (`posts/{postId}/{uuid}_{fileName}`), and committed by `MinioWebhookService` invoking `CreateCommentService.createComment`. `comment.content` stores a serialized JSON string inside the MySQL `TEXT` column — e.g. `{"type":"pdf","contentPayload":"reportX.pdf","fileKey":"posts/...","fileName":"reportX.pdf","mimeType":"application/pdf","fileSize":12345}` (escaped in SQL dumps as `'{\"type\":\"pdf\",\"contentPayload\":\"reportX.pdf\",...}'`). Downloads require `X-User-Id` and `X-Membership-Id` passing `CommentPolicy.validateReadComment`.

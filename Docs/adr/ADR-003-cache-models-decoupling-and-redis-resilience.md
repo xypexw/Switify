@@ -20,7 +20,7 @@ Previously, Redis DAOs serialized JPA `@Entity` classes directly using Jackson w
 Created a single dedicated package `com.github.peacockxt.infrastructure.cache.models` containing **11 flat POJOs** mirroring MySQL columns 1:1 with scalar foreign keys (no JPA annotations, no lazy proxies):
 - `CacheUser`, `CacheTeam`, `CacheMembership`, `CacheChannel`, `CacheMessage`, `CachePrivateSession`, `CacheDirectMessage`, `CachePost`, `CacheComment`, `CacheEvent`, `CacheCustomEmoji`.
 - `RedisConfig` defines a dedicated typed `RedisTemplate<String, Cache*>` bean per model using `Jackson2JsonRedisSerializer<>(redisMapper, Cache*.class)` with `StringRedisSerializer` for keys/hash-keys. `Hibernate6Module` is completely removed from `RedisConfig`.
-- `JacksonConfig` registers `BlackbirdModule` and `JavaTimeModule` and disables `FAIL_ON_UNKNOWN_PROPERTIES`.
+- `JacksonConfig` registers `BlackbirdModule` and `JavaTimeModule`, disables `SerializationFeature.WRITE_DATES_AS_TIMESTAMPS` (ISO-8601 date/time strings), and disables `FAIL_ON_UNKNOWN_PROPERTIES`.
 - `CacheUser` intentionally stores the Argon2id `password` hash (accepted per BFF trust model).
 
 ### 2. Circuit Breaker & Split Write/Invalidate Semantics (`RedisOperationGuard`)
