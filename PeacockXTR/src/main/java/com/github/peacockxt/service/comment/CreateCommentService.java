@@ -2,73 +2,61 @@ package com.github.peacockxt.service.comment;
 
 import com.github.peacockxt.dto.event.CommentPayload;
 import com.github.peacockxt.dto.event.InternalEvent;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.CommentRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheComment;
-import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
-import com.github.peacockxt.infrastructure.cache.models.CachePost;
+import com.github.peacockxt.infrastructure.constants.RealtimeEvent;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.Comment;
 import com.github.peacockxt.models.Post;
-import com.github.peacockxt.policy.CommentPolicy;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.CommentRepository;
 import com.github.peacockxt.repository.implementation.PostRepository;
+import com.github.peacockxt.security.guard.AccessGuard;
 import com.github.peacockxt.service.SnowflakeIdGenerator;
 import com.github.peacockxt.service.provider.CommentProvider;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.PostProvider;
-import jakarta.transaction.Transactional;
-import lombok.AllArgsConstructor;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class CreateCommentService {
+
     private final CommentRepository commentRepository;
     private final PostRepository postRepository;
     private final CommentRedisDao commentRedisDao;
-    private final PostProvider postProvider;
     private final SnowflakeIdGenerator snowflakeIdGenerator;
-    private final CommentPolicy commentPolicy;
-    private final MembershipProvider membershipProvider;
+    private final AccessGuard accessGuard;
     private final CommentProvider commentProvider;
     private final LocalEventDispatcher localEventDispatcher;
 
-    private final String DEFAULT_STATUS = "DEFAULT";
-    private final String EVENT_NAME = "CREATE_COMMENT";
-
     @Transactional
-    public void createComment(Long userId, Long membershipId, Long postId, String content, Long replyToId) {
-        CacheMembership membership = membershipProvider.getMembership(membershipId);
-        CachePost post = postProvider.getPost(postId);
+    public void createComment(Long userId, Long postId, String content, Long replyToId) {
+        accessGuard.requirePostAccess(userId, postId, null, true);
 
-        // Only fetch replyTarget when replyToId is provided to avoid unnecessary Redis/DB lookups
-        CacheComment replyTarget = (replyToId != null) ? commentProvider.getComment(replyToId) : null;
-
-        // Validate permissions, non-blank content, and same-post reply target in policy
-        commentPolicy.validateCreateComment(userId, membership, post, content, replyToId, replyTarget);
+        if (replyToId != null) {
+            CacheComment replyTarget = commentProvider.findById(replyToId)
+                    .orElseThrow(() -> AppException.notFound("Replied comment not found"));
+            if (!postId.equals(replyTarget.getPostId())) {
+                throw AppException.notFound("Cannot reply to a comment from another post");
+            }
+            if (EntityStatus.DELETED.matches(replyTarget.getStatus())) {
+                throw AppException.conflict("Cannot reply to a deleted comment");
+            }
+        }
 
         Comment comment = commentBuilder(userId, postId, content, replyToId);
         commentRepository.save(comment);
 
         localEventDispatcher.dispatchToRabbitMQ(internalEventBuilder(comment, postId));
 
-        CacheComment cacheComment = CacheComment.builder()
-                .commentId(comment.getCommentId())
-                .content(comment.getContent())
-                .status(comment.getStatus())
-                .createBy(comment.getCreateBy())
-                .updateBy(comment.getUpdateBy())
-                .createAt(comment.getCreateAt())
-                .updateAt(comment.getUpdateAt())
-                .replyToId(comment.getReplyToId())
-                .postId(postId)
-                .build();
-
+        CacheComment cacheComment = CommentProvider.toCacheComment(comment);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
@@ -79,13 +67,14 @@ public class CreateCommentService {
 
     private Comment commentBuilder(Long userId, Long postId, String content, Long replyToId) {
         Post postRef = postRepository.getReferenceById(postId);
+        LocalDateTime now = LocalDateTime.now();
         return Comment.builder()
                 .commentId(snowflakeIdGenerator.nextId())
                 .content(content)
-                .status(DEFAULT_STATUS)
-                .createAt(LocalDateTime.now())
+                .status(EntityStatus.DEFAULT.getValue())
+                .createAt(now)
                 .createBy(userId)
-                .updateAt(LocalDateTime.now())
+                .updateAt(now)
                 .updateBy(userId)
                 .replyToId(replyToId)
                 .post(postRef)
@@ -105,7 +94,7 @@ public class CreateCommentService {
                 .build();
 
         return InternalEvent.<CommentPayload>builder()
-                .eventType(EVENT_NAME)
+                .eventType(RealtimeEvent.CREATE_COMMENT.getEventName())
                 .payload(payload)
                 .destination(WebsocketDestination.POST.getDestination(postId))
                 .build();

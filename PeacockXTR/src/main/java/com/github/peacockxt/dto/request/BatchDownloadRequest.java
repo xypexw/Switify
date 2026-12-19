@@ -1,6 +1,11 @@
 package com.github.peacockxt.dto.request;
+
+import jakarta.validation.constraints.NotEmpty;
+
 import java.util.List;
+
 public class BatchDownloadRequest {
+    @NotEmpty(message = "The objectNames list must not be empty")
     private List<String> objectNames;
 
     public BatchDownloadRequest() {}

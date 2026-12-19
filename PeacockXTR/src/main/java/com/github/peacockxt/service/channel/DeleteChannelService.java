@@ -2,16 +2,19 @@ package com.github.peacockxt.service.channel;
 
 import com.github.peacockxt.dto.event.ChannelPayload;
 import com.github.peacockxt.dto.event.InternalEvent;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.MessageRedisDao;
 import com.github.peacockxt.infrastructure.cache.TeamChannelRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
+import com.github.peacockxt.infrastructure.constants.RealtimeEvent;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.Channel;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.EntityStatus;
+import com.github.peacockxt.models.constant.TeamRole;
 import com.github.peacockxt.repository.implementation.ChannelRepository;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -20,66 +23,48 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.time.LocalDateTime;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class DeleteChannelService {
+
     private final ChannelRepository channelRepository;
     private final TeamChannelRedisDao teamChannelRedisDao;
     private final MessageRedisDao messageRedisDao;
-    private final MembershipProvider membershipProvider;
-
+    private final AccessGuard accessGuard;
     private final LocalEventDispatcher localEventDispatcher;
 
-    private final String deletedStatus = "DELETED";
-    private final String event_name = "DELETE_CHANNEL";
-
     @Transactional
-    public void deleteChannel(Long channelId, Long userId, Long teamId, Long membershipId) {
+    public void deleteChannel(Long channelId, Long userId, Long teamId) {
+        CacheMembership membership = accessGuard.requireTeamWriter(userId, teamId);
 
-        CacheMembership membership = membershipProvider.getMembership(membershipId);
         Channel channel = channelRepository.getChannelByChannelId(channelId);
-
-        if (membership == null) {
-            throw new BusinessLogicException("Membership not found");
+        if (channel == null || !teamId.equals(channel.getTeamId())) {
+            throw AppException.notFound("Channel not found in this team");
         }
-        if (!membership.getUserId().equals(userId) || !membership.getTeamId().equals(teamId)) {
-            throw new BusinessLogicException("UserId or Team Id in Membership mismatch");
-        }
-
-        if (channel == null) {
-            throw new BusinessLogicException("Channel not found");
+        if (EntityStatus.DELETED.matches(channel.getStatus())) {
+            throw AppException.conflict("Channel is already deleted");
         }
 
-        // Cross-team IDOR & Redis ZSET guard: verify channel belongs to the URL teamId
-        if (!teamId.equals(channel.getTeamId())) {
-            throw new BusinessLogicException("Channel does not belong to this team");
+        boolean isCreator = userId.equals(channel.getCreateBy());
+        if (!isCreator && !TeamRole.isTeamAdmin(membership.getRole())) {
+            throw AppException.forbidden("Only channel creator or team admin can delete this channel");
         }
 
-        // Prevent duplicate deletions and redundant DELETE_CHANNEL broadcasts
-        if (deletedStatus.equals(channel.getStatus())) {
-            throw new BusinessLogicException("Channel is already deleted");
-        }
-
-        if ("READER".equals(membership.getRole())) {
-            throw new BusinessLogicException("Doesn't have permission to delete channel");
-        }
-
-        boolean isCreator = channel.getCreateBy().equals(membership.getUserId());
-        boolean isOwner = "OWNER".equals(membership.getRole());
-        boolean isAdmin = "ADMIN".equals(membership.getRole());
-        if (!isCreator && !isOwner && !isAdmin) {
-            throw new BusinessLogicException("Doesn't have permission to update channel");
-        }
-
-        channel.setUpdateBy(membership.getUserId());
+        channel.setUpdateBy(userId);
         channel.setUpdateAt(LocalDateTime.now());
-        channel.setStatus(deletedStatus);
+        channel.setStatus(EntityStatus.DELETED.getValue());
 
         channelRepository.save(channel);
 
-        ChannelPayload payload = ChannelPayload.builder().channelId(channelId).teamId(teamId)
-                .status(deletedStatus).build();
-        localEventDispatcher.dispatchToRabbitMQ(InternalEvent.<ChannelPayload>builder().payload(payload)
-                .eventType(event_name).destination(WebsocketDestination.TEAM.getDestination(teamId)).build());
+        ChannelPayload payload = ChannelPayload.builder()
+                .channelId(channelId)
+                .teamId(teamId)
+                .status(EntityStatus.DELETED.getValue())
+                .build();
+        localEventDispatcher.dispatchToRabbitMQ(InternalEvent.<ChannelPayload>builder()
+                .payload(payload)
+                .eventType(RealtimeEvent.DELETE_CHANNEL.getEventName())
+                .destination(WebsocketDestination.TEAM.getDestination(teamId))
+                .build());
 
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override

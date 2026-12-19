@@ -2,17 +2,21 @@ package com.github.peacockxt.service.message;
 
 import com.github.peacockxt.dto.event.InternalEvent;
 import com.github.peacockxt.dto.event.MessagePayload;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.MessageRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheMessage;
+import com.github.peacockxt.infrastructure.constants.RealtimeEvent;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.Channel;
 import com.github.peacockxt.models.Message;
-import com.github.peacockxt.policy.MessagePolicy;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.ChannelRepository;
 import com.github.peacockxt.repository.implementation.MessageRepository;
+import com.github.peacockxt.security.guard.AccessGuard;
 import com.github.peacockxt.service.SnowflakeIdGenerator;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.service.provider.MessageProvider;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -20,9 +24,10 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 @Slf4j
 public class CreateMessageService {
 
@@ -30,33 +35,27 @@ public class CreateMessageService {
     private final MessageRedisDao messageRedisDao;
     private final ChannelRepository channelRepository;
     private final SnowflakeIdGenerator snowflakeIdGenerator;
-    private final MessagePolicy messagePolicy;
-
+    private final AccessGuard accessGuard;
+    private final MessageProvider messageProvider;
     private final LocalEventDispatcher localEventDispatcher;
-    private static final String DEFAULT_STATUS = "DEFAULT";
-    private static final String event_name = "CREATE_MESSAGE";
 
     @Transactional
-    public void createMessage(Long senderId, String content, Long replyId, Long channelId, Long membershipId) {
-        // Use the 5-arg overload to also validate non-blank content and same-channel replyId
-        messagePolicy.validateCanCreateMessage(channelId, membershipId, senderId, content, replyId);
+    public void createMessage(Long senderId, String content, Long replyId, Long channelId) {
+        accessGuard.requireChannelAccess(senderId, channelId, null, true);
+
+        if (replyId != null) {
+            CacheMessage replyTarget = messageProvider.findById(replyId).orElse(null);
+            if (replyTarget == null || !Objects.equals(channelId, replyTarget.getChannelId())) {
+                throw AppException.notFound("Reply target message does not exist in this channel");
+            }
+        }
 
         Message message = messageBuilder(senderId, content, replyId, channelId);
         messageRepository.save(message);
 
         localEventDispatcher.dispatchToRabbitMQ(internalEventBuilder(message, channelId));
 
-        CacheMessage cacheMessage = CacheMessage.builder()
-                .messageId(message.getMessageId())
-                .content(message.getContent())
-                .senderId(message.getSenderId())
-                .createAt(message.getCreateAt())
-                .updateAt(message.getUpdateAt())
-                .status(message.getStatus())
-                .replyToId(message.getReplyToId())
-                .channelId(channelId)
-                .build();
-
+        CacheMessage cacheMessage = MessageProvider.toCacheMessage(message);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
@@ -73,7 +72,7 @@ public class CreateMessageService {
                 .content(content)
                 .createAt(now)
                 .replyToId(replyId)
-                .status(DEFAULT_STATUS)
+                .status(EntityStatus.DEFAULT.getValue())
                 .updateAt(now)
                 .senderId(senderId)
                 .channel(channel)
@@ -95,7 +94,7 @@ public class CreateMessageService {
 
         return InternalEvent.<MessagePayload>builder()
                 .payload(payload)
-                .eventType(event_name)
+                .eventType(RealtimeEvent.CREATE_MESSAGE.getEventName())
                 .destination(WebsocketDestination.CHANNEL.getDestination(channelId))
                 .build();
     }

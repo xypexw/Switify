@@ -12,10 +12,11 @@
 | Controller | `controller/AuthController.java`, `controller/UserController.java` | `/api/auth` endpoints (`login`, `refresh`, `delete-avatar`) and `/api/v1/users` single/bulk profile read endpoints |
 | Service | `service/user/UserLoginService.java`, `service/user/ReadUserService.java` | Auth/JWT/token refresh and batch-cached user lookup (anti-N+1, PII-safe projection) |
 | Service | `service/storage/AvatarService.java` | Persists `user.avatar_url` (invoked by webhook or delete endpoint), evicts `USER_PROFILE`, and deletes old `avatars/{userId}/*` objects from MinIO |
-| Provider | `service/provider/UserProvider.java` | Read-through `getUser(userId)`, `hasUser(userId)`, and shared `toCacheUser` mapper |
+| Access Guard | `security/guard/AccessGuard.java` | `requireActiveCaller(userId)` (`401`/`403`) & `requireActiveTargetUser(targetId)` |
+| Pure Provider | `service/provider/UserProvider.java` | Read-only cached `findById(userId)` and shared `toCacheUser` mapper (omits `password` hash) |
 | Security | `security/JwtService.java`, `configuration/PasswordConfig.java` | HS256 JWT minting, Argon2id `PasswordEncoder` |
 | Cache DAO | `infrastructure/cache/UserSessionRedisDao.java` | Manages `USER_PROFILE` (single + batch `MGET`/pipelined warm), `USER_MAPPING_USERNAME`, `SESSION_TOKEN`, `REFRESH_TOKEN`, and `USER_ONLINE` (single + batch `MGET`) |
-| Cache Model | `infrastructure/cache/models/CacheUser.java` | 1:1 flat mirror of `user` table (includes Argon2id `password` hash) |
+| Cache Model | `infrastructure/cache/models/CacheUser.java` | 1:1 flat mirror of `user` table (never caches `password` hash) |
 | Repository | `repository/implementation/UserRepository.java` | `getUserByUserId`, `getUserByUserName`, `findByUserIdIn` |
 | Entity | `models/User.java` | MySQL `user` table (`idx_username_unique` on `user_name`) |
 
@@ -35,8 +36,8 @@ Base path: `/api/v1/users`
 
 | Method | Path | `@Idempotent` | Required Headers | Request / Query | Response |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| `GET` | `/api/v1/users/{userId}` | No | `X-User-Id` *(bound `required = false` so service returns HTTP `400`)* | — | `200 OK` -> `UserResponse` (`email` populated only when `userId == X-User-Id`; never exposes `password`/`systemRole`/`config`) |
-| `GET` | `/api/v1/users` | No | `X-User-Id` *(bound `required = false` so service returns HTTP `400`)* | `?userIds=1,2,3` (max `100`) | `200 OK` -> `List<UserResponse>` (deduplicated, ordered, omits unknown/`DELETED` IDs) |
+| `GET` | `/api/v1/users/{userId}` | No | `X-User-Id` *(bound `required = false`; returns `401` if missing)* | — | `200 OK` -> `UserResponse` (`email` populated only when `userId == X-User-Id`; `404 NOT_FOUND` for unknown/`DELETED`; never exposes `password`/`systemRole`/`config`) |
+| `GET` | `/api/v1/users` | No | `X-User-Id` *(bound `required = false`; returns `401` if missing)* | `?userIds=1,2,3` (max `100`) | `200 OK` -> `List<UserResponse>` (deduplicated, ordered, omits unknown/`DELETED` IDs) |
 
 ---
 
@@ -44,7 +45,7 @@ Base path: `/api/v1/users`
 
 | `RedisKey` | Pattern | Type | Base TTL | Jitter | Notes |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `USER_PROFILE` | `peacockxt:user:{userId}:profile` | `VALUE` (`CacheUser`) | `7 days` | `+0..1799s` | Populated on login & `UserProvider.getUser()` cache miss |
+| `USER_PROFILE` | `peacockxt:user:{userId}:profile` | `VALUE` (`CacheUser`) | `7 days` | `+0..1799s` | Populated on login & `UserProvider.findById()` cache miss (never stores `password`) |
 | `USER_MAPPING_USERNAME` | `peacockxt:user:mapping:username:{username}` | `VALUE` (`Long`) | `7 days` | `+0..1799s` | Username -> `userId` lookup cache |
 | `SESSION_TOKEN` | `peacockxt:session:token:{accessToken}` | `VALUE` (`String` userId) | `15 min` | None | Matches `ACCESS_TOKEN_EXP = 900_000 ms` |
 | `REFRESH_TOKEN` | `peacockxt:session:refresh_token:{refreshToken}` | `VALUE` (`String` userId) | `7 days` | None | Matches `REFRESH_TOKEN_EXP = 604_800_000 ms` |
@@ -71,11 +72,11 @@ sequenceDiagram
     Svc->>DB: getUserByUserName(username)
     Svc->>Svc: Argon2id passwordEncoder.matches(raw, hash)
     alt Invalid credentials
-        Svc-->>Client: 401 Unauthorized (ResponseStatusException)
+        Svc-->>Client: 401 Unauthorized (AppException)
     end
-    Svc->>Svc: Check BLOCKED_STATUSES (BANNED, DELETED, SUSPENDED, INACTIVE)
+    Svc->>Svc: Check UserStatus.isBlocked (BANNED, DELETED, SUSPENDED, INACTIVE)
     alt Account blocked
-        Svc-->>Client: 403 Forbidden (ResponseStatusException)
+        Svc-->>Client: 403 Forbidden (AppException)
     end
     Svc->>JWT: generateAccessToken(userId, username, systemRole, 15m)
     Svc->>JWT: generateRefreshToken(userId, 7d)
@@ -95,13 +96,12 @@ sequenceDiagram
 
 ### 4.3 Avatar Lifecycle & Old Object Cleanup (`AvatarService` + MinIO Webhook)
 - **Avatar Update (Webhook-only):** Client requests a locked `image/webp` (max 5 MB) `UploadPolicyResponse` from `POST /api/v1/public-storage/upload-policy` (`type="USER_AVATAR"`), uploads directly to `uploadUrl` (`/peacock-bucket-public`), and MinIO triggers `POST /api/minio/webhook` -> `MinioWebhookService` -> `avatarService.updateAvatarLink(objectKey, userId)`.
-- **Avatar Delete (`DELETE /api/auth/delete-avatar`):** Calls `avatarService.deleteAvatarLink(userId)`, resetting `avatar_url = ""`.
+- **Avatar Delete (`DELETE /api/auth/delete-avatar`):** Calls `avatarService.deleteAvatarLink(userId)`, resetting `avatar_url = ""` (throws `404 NOT_FOUND` if user does not exist).
 - **Automatic MinIO Cleanup (`afterCommit`):** Both `updateAvatarLink` and `deleteAvatarLink` capture `oldAvatarUrl` before saving MySQL, then inside `afterCommit()` evict `USER_PROFILE` (`safeInvalidate`) and call `publicStorageUploader.deleteObject(oldAvatarUrl)` **only if** `oldAvatarUrl` starts with `"avatars/"` (seeded assets like `default_avatar.webp` are protected).
 
 ### 4.4 Cross-Domain Read-Through & Anti-N+1 User Reads (`UserProvider` & `ReadUserService`)
-- `UserProvider.getUser(userId)`: Checks `USER_PROFILE` -> on miss, queries MySQL -> maps to `CacheUser` via `toCacheUser` -> writes back to Redis (`safeWrite`) -> returns `CacheUser`.
-- `UserProvider.hasUser(userId)`: Delegates to `getUser(userId) != null`.
-- `ReadUserService` (`getUserById`, `getUsersByIds`): Authenticates caller via `X-User-Id`, deduplicates up to `100` `userIds`, executes batch Redis `MGET` (`getUserProfileBatch`), falls back with a single `findByUserIdIn` SQL query for misses, skips `DELETED` rows (no cache pollution), batch-warms Redis via `saveUserProfileBatch`, checks presence in batch via `getOnlineUserIdsBatch`, and projects to `UserResponse` (`email` returned only for self, never exposing `password`, `systemRole`, or `config`).
+- `UserProvider.findById(userId)`: Checks `USER_PROFILE` -> on miss, queries MySQL -> maps to `CacheUser` via `toCacheUser` (omitting `password`) -> writes back to Redis (`safeWrite`) -> returns `Optional<CacheUser>`.
+- `ReadUserService` (`getUserById`, `getUsersByIds`): Authenticates caller via `accessGuard.requireActiveCaller(requesterId)` (`401`/`403`), deduplicates up to `100` `userIds` (`400 VALIDATION_ERROR` if `> 100`), executes batch Redis `MGET` (`getUserProfileBatch`), falls back with a single `findByUserIdIn` SQL query for misses, skips `DELETED` rows (no cache pollution; single-read returns `404 NOT_FOUND`), batch-warms Redis via `saveUserProfileBatch`, checks presence in batch via `getOnlineUserIdsBatch`, and projects to `UserResponse` (`email` returned only for self, never exposing `password`, `systemRole`, or `config`).
 
 ---
 

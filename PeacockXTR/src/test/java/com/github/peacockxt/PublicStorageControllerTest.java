@@ -163,56 +163,62 @@ class PublicStorageControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> All 6 return HTTP {@code 400 Bad Request}.</p>
      */
     @Test
-    void uploadPolicy_invalidTypeEmojiNameDuplicateReaderNonMemberOrUnknownUser_returns400() throws Exception {
-        // Invalid emojiName regex
+    void uploadPolicy_invalidTypeEmojiNameDuplicateReaderNonMemberOrUnknownUser_returnsSemanticErrors() throws Exception {
+        // Invalid emojiName regex -> 400 VALIDATION_ERROR
         mockMvc.perform(post("/api/v1/public-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "type", "SERVER_EMOJI", "teamId", SeedData.TEAM_PHOENIX_DEV, "emojiName", "bad emoji!"
                         ))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
 
-        // Duplicate emojiName
+        // Duplicate emojiName -> 409 CONFLICT
         mockMvc.perform(post("/api/v1/public-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "type", "SERVER_EMOJI", "teamId", SeedData.TEAM_PHOENIX_DEV, "emojiName", SeedData.EMOJI_T1_DEPLOY_ROCKET
                         ))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONFLICT"));
 
-        // READER role blocked
+        // READER role blocked -> 403 FORBIDDEN
         mockMvc.perform(post("/api/v1/public-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_MAYA_READER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "type", "SERVER_EMOJI", "teamId", SeedData.TEAM_PHOENIX_DEV, "emojiName", "reader_try"
                         ))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
-        // Non-member blocked
+        // Non-member blocked -> 403 FORBIDDEN
         mockMvc.perform(post("/api/v1/public-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_MICHAEL_LEADER_T2)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "type", "SERVER_EMOJI", "teamId", SeedData.TEAM_PHOENIX_DEV, "emojiName", "outsider_try"
                         ))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
-        // Unsupported type
+        // Unsupported type -> 400 VALIDATION_ERROR
         mockMvc.perform(post("/api/v1/public-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of("type", "BANNER"))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
 
-        // Non-existent user
+        // Non-existent user -> 401 UNAUTHORIZED
         mockMvc.perform(post("/api/v1/public-storage/upload-policy")
                         .header("X-User-Id", SeedData.NON_EXISTENT_USER_ID)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of("type", "USER_AVATAR"))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("UNAUTHORIZED"));
     }
 
     /**

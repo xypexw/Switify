@@ -32,10 +32,10 @@ public class ChannelController {
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
             @PathVariable Long teamId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestHeader("X-Membership-Id") Long membershipId,
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
             @Valid @RequestBody CreateChannelRequest request
     ) {
-        createChannelService.createChannel(request.getName(), request.getDescription(), userId, teamId, membershipId);
+        createChannelService.createChannel(request.getName(), request.getDescription(), userId, teamId);
         return ResponseEntity.status(HttpStatus.CREATED).build();
     }
 
@@ -43,10 +43,10 @@ public class ChannelController {
     public ResponseEntity<List<ChannelResponse>> getChannels(
             @PathVariable Long teamId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestHeader("X-Membership-Id") Long membershipId,
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
             @RequestParam(required = false) Long cursorId
     ) {
-        List<ChannelResponse> responses = readChannelService.readChannels(teamId, membershipId, userId, cursorId);
+        List<ChannelResponse> responses = readChannelService.readChannels(teamId, userId, cursorId);
         return ResponseEntity.ok(responses);
     }
 
@@ -57,11 +57,10 @@ public class ChannelController {
             @PathVariable Long teamId,
             @PathVariable Long channelId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestHeader("X-Membership-Id") Long membershipId,
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
             @Valid @RequestBody UpdateChannelRequest request
     ) {
-        updateChannelService.updateChannel(channelId, request.getName(), request.getDescription(),
-                userId, teamId, membershipId);
+        updateChannelService.updateChannel(channelId, request.getName(), request.getDescription(), userId, teamId);
         return ResponseEntity.ok().build();
     }
 
@@ -72,9 +71,9 @@ public class ChannelController {
             @PathVariable Long teamId,
             @PathVariable Long channelId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestHeader("X-Membership-Id") Long membershipId
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId
     ) {
-        deleteChannelService.deleteChannel(channelId, userId, teamId, membershipId);
+        deleteChannelService.deleteChannel(channelId, userId, teamId);
         return ResponseEntity.noContent().build();
     }
 }

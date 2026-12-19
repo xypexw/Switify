@@ -264,7 +264,7 @@ components:
               name: Phoenix Engineering
               description: Core backend systems
               status: DEFAULT
-              type: ENGINEERING
+              type: PUBLIC
 
     UpdateTeamEvent:
       name: UPDATE_TEAM
@@ -291,7 +291,7 @@ components:
               name: Phoenix Engineering
               description: Updated core backend description
               status: UPDATED
-              type: ENGINEERING
+              type: PRIVATE
 
     DeleteTeamEvent:
       name: DELETE_TEAM
@@ -794,6 +794,7 @@ components:
           enum: [DEFAULT, UPDATED, DELETED]
         type:
           type: string
+          enum: [PUBLIC, PRIVATE]
 
     ChannelPayload:
       type: object

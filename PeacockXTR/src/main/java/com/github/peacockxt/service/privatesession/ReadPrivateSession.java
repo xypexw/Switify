@@ -1,13 +1,14 @@
 package com.github.peacockxt.service.privatesession;
 
 import com.github.peacockxt.dto.response.PrivateSessionResponse;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.PrivateSessionRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CachePrivateSession;
 import com.github.peacockxt.models.PrivateSession;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
 import com.github.peacockxt.repository.implementation.PrivateSessionRepository;
-import com.github.peacockxt.service.provider.UserProvider;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import com.github.peacockxt.service.provider.PrivateSessionProvider;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
@@ -16,26 +17,24 @@ import static java.lang.Math.max;
 import static java.lang.Math.min;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class ReadPrivateSession {
+
     private final PrivateSessionRedisDao privateSessionRedisDao;
     private final PrivateSessionRepository privateSessionRepository;
-    private final UserProvider userProvider;
+    private final AccessGuard accessGuard;
 
     public PrivateSessionResponse getSinglePrivateSessionByUser(Long userId, Long targetId) {
-        if (!userProvider.hasUser(userId))
-            throw new BusinessLogicException("User does not exist");
-
-        if (!userProvider.hasUser(targetId))
-            throw new BusinessLogicException("Target User does not exist");
+        accessGuard.requireActiveCaller(userId);
+        accessGuard.requireActiveTargetUser(targetId);
 
         Long smallerId = min(userId, targetId);
         Long largerId = max(userId, targetId);
 
         PrivateSession foundSession = privateSessionRepository.findByConnectorIdAndReceiverId(smallerId, largerId)
-                .orElseThrow(() -> new BusinessLogicException("Private session not found"));
+                .orElseThrow(() -> AppException.notFound("Private session not found"));
 
-        privateSessionRedisDao.saveSessionInfo(foundSession.getId(), toCachePrivateSession(foundSession));
+        privateSessionRedisDao.saveSessionInfo(foundSession.getId(), PrivateSessionProvider.toCachePrivateSession(foundSession));
 
         PrivateSessionResponse privateSessionResponse = new PrivateSessionResponse();
         privateSessionResponse.setPartnerId(targetId);
@@ -44,7 +43,7 @@ public class ReadPrivateSession {
     }
 
     public List<PrivateSessionResponse> getPrivateSessionByUser(Long userId) {
-        if (!userProvider.hasUser(userId)) throw new BusinessLogicException("User does not exist");
+        accessGuard.requireActiveCaller(userId);
 
         List<Long> indexes = getPrivateSessionIds(userId);
         if (indexes.isEmpty()) {
@@ -93,7 +92,7 @@ public class ReadPrivateSession {
             List<PrivateSession> fromDb = privateSessionRepository.getPrivateSessionListByIds(missingIds);
             List<CachePrivateSession> toCache = new ArrayList<>(fromDb.size());
             for (PrivateSession entity : fromDb) {
-                CachePrivateSession cacheSession = toCachePrivateSession(entity);
+                CachePrivateSession cacheSession = PrivateSessionProvider.toCachePrivateSession(entity);
                 map.put(cacheSession.getId(), cacheSession);
                 toCache.add(cacheSession);
             }
@@ -126,16 +125,5 @@ public class ReadPrivateSession {
             result.add(privateSessionResponse);
         }
         return result;
-    }
-
-    private CachePrivateSession toCachePrivateSession(PrivateSession entity) {
-        return CachePrivateSession.builder()
-                .id(entity.getId())
-                .connectorId(entity.getConnectorId())
-                .receiverId(entity.getReceiverId())
-                .createAt(entity.getCreateAt())
-                .status(entity.getStatus())
-                .createBy(entity.getCreateBy())
-                .build();
     }
 }

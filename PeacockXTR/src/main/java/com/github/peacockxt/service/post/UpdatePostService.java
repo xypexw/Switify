@@ -2,21 +2,19 @@ package com.github.peacockxt.service.post;
 
 import com.github.peacockxt.dto.event.InternalEvent;
 import com.github.peacockxt.dto.event.PostPayload;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.PostRedisDao;
-import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
-import com.github.peacockxt.infrastructure.cache.models.CacheTeam;
+import com.github.peacockxt.infrastructure.constants.RealtimeEvent;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.Post;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.PostRepository;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.TeamProvider;
-import com.github.peacockxt.service.provider.UserProvider;
-import jakarta.transaction.Transactional;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -24,27 +22,31 @@ import java.time.LocalDateTime;
 
 @Service
 @Slf4j
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class UpdatePostService {
-    private static final String DELETED_STATUS = "DELETED";
-    private static final String READER_ROLE = "READER";
 
     private final PostRepository postRepository;
     private final PostRedisDao postRedisDao;
-    private final UserProvider userProvider;
-    private final TeamProvider teamProvider;
-    private final MembershipProvider membershipProvider;
+    private final AccessGuard accessGuard;
     private final LocalEventDispatcher localEventDispatcher;
 
-    private final String updatedStatus = "UPDATED";
-    private final String event_name = "UPDATE_POST";
     @Transactional
-    public void updatePost(Long postId, Long updaterId, String title,
-                           String description, Long membershipId, Long teamId) {
+    public void updatePost(Long postId, Long updaterId, String title, String description, Long teamId) {
+        accessGuard.requireTeamWriter(updaterId, teamId);
+
         Post post = postRepository.findById(postId).orElse(null);
-        validateCanUpdate(post, updaterId, membershipId, teamId , title );
-        assert post != null;
-        post.setStatus(updatedStatus);
+        if (post == null || !teamId.equals(post.getTeamId())) {
+            throw AppException.notFound("Post not found in this team");
+        }
+        if (EntityStatus.DELETED.matches(post.getStatus())) {
+            throw AppException.conflict("Cannot update a deleted post");
+        }
+        if (!updaterId.equals(post.getCreateBy())) {
+            throw AppException.forbidden("Only the post creator can edit this post");
+        }
+
+        post.setStatus(EntityStatus.UPDATED.getValue());
+        post.setUpdateBy(updaterId);
         post.setUpdateAt(LocalDateTime.now());
         post.setTitle(title);
         post.setDescription(description);
@@ -71,55 +73,9 @@ public class UpdatePostService {
                 .description(post.getDescription())
                 .build();
         return InternalEvent.<PostPayload>builder()
-                .eventType(event_name)
+                .eventType(RealtimeEvent.UPDATE_POST.getEventName())
                 .destination(WebsocketDestination.TEAM.getDestination(teamId))
                 .payload(postPayload)
                 .build();
     }
-    /**
-     * Self-contained guard specific to UpdatePostService (decoupled from PostPolicy).
-     */
-    private void validateCanUpdate(Post post, Long updaterId, Long membershipId, Long teamId, String title) {
-        if (title == null || title.isBlank()) {
-            throw new BusinessLogicException("Post title must not be blank");
-        }
-        if (updaterId == null || !userProvider.hasUser(updaterId)) {
-            throw new BusinessLogicException("user does not exist");
-        }
-        CacheTeam team = teamProvider.getTeam(teamId);
-        if (team == null || DELETED_STATUS.equals(team.getStatus())) {
-            throw new BusinessLogicException("team does not exist");
-        }
-
-        // Validate that the membership matches both userId and teamId.
-        CacheMembership membership = membershipProvider.getMembership(membershipId);
-        if (membership == null) {
-            throw new BusinessLogicException("membership not found");
-        }
-        if (!updaterId.equals(membership.getUserId())) {
-            throw new BusinessLogicException("membership does not belong to user");
-        }
-        if (!teamId.equals(membership.getTeamId())) {
-            throw new BusinessLogicException("membership does not belong to team");
-        }
-        if (READER_ROLE.equals(membership.getRole())) {
-            throw new BusinessLogicException("user does not have permission");
-        }
-
-        if (post == null) {
-            throw new BusinessLogicException("post not found");
-        }
-        // [FIX CROSS-TEAM IDOR] Enforce that the post belongs to the teamId specified in the URL.
-        if (!teamId.equals(post.getTeamId())) {
-            throw new BusinessLogicException("Post does not belong to this team");
-        }
-        // [FIX TOMBSTONE RESURRECTION] Prevent updating a soft-deleted post.
-        if (DELETED_STATUS.equals(post.getStatus())) {
-            throw new BusinessLogicException("Cannot update a deleted post");
-        }
-        if (!updaterId.equals(post.getCreateBy())) {
-            throw new BusinessLogicException("user is not post creator");
-        }
-    }
-
 }

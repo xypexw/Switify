@@ -12,5 +12,7 @@ import lombok.NoArgsConstructor;
 public class MembershipResponse {
     private Long membershipId;
     private Long userId;
+    private Long teamId;
     private String role;
+    private String status;
 }

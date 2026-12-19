@@ -116,7 +116,7 @@ class PrivateStorageControllerTest extends AbstractIntegrationTest {
         assertThat(dmPolicy.fields()).doesNotContainKey("uploadUrl");
         assertThat(dmPolicy.fields().get("key")).startsWith("sessions/" + SeedData.SESSION_MARCUS_SARAH + "/");
 
-        // Non-participant DM_FILE -> 400
+        // Non-participant DM_FILE -> 403 FORBIDDEN
         mockMvc.perform(post("/api/v1/private-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_JAMES_MEMBER_T1)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -126,7 +126,8 @@ class PrivateStorageControllerTest extends AbstractIntegrationTest {
                                 "contentType", "image/png",
                                 "sessionId", SeedData.SESSION_MARCUS_SARAH
                         ))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
         // Authorized COMMENT_FILE
         MvcResult cmtRes = mockMvc.perform(post("/api/v1/private-storage/upload-policy")
@@ -147,7 +148,7 @@ class PrivateStorageControllerTest extends AbstractIntegrationTest {
         assertThat(cmtPolicy.fields()).doesNotContainKey("uploadUrl");
         assertThat(cmtPolicy.fields().get("key")).startsWith("posts/" + SeedData.POST_T1_MAIN + "/");
 
-        // READER COMMENT_FILE -> 400
+        // READER COMMENT_FILE -> 403 FORBIDDEN
         mockMvc.perform(post("/api/v1/private-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_MAYA_READER)
                         .header("X-Membership-Id", SeedData.MBS_MAYA_TEAM1_READER)
@@ -158,9 +159,10 @@ class PrivateStorageControllerTest extends AbstractIntegrationTest {
                                 "contentType", "video/mp4",
                                 "postId", SeedData.POST_T1_MAIN
                         ))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
-        // Wrong type string DIRECT_MESSAGE_FILE -> 400
+        // Wrong type string DIRECT_MESSAGE_FILE -> 400 VALIDATION_ERROR
         mockMvc.perform(post("/api/v1/private-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -170,7 +172,8 @@ class PrivateStorageControllerTest extends AbstractIntegrationTest {
                                 "contentType", "application/pdf",
                                 "sessionId", SeedData.SESSION_MARCUS_SARAH
                         ))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
     }
 
     /**
@@ -219,19 +222,12 @@ class PrivateStorageControllerTest extends AbstractIntegrationTest {
                                     "sessionId", SeedData.SESSION_MARCUS_SARAH
                             ))))
                     .andExpect(status().isBadRequest())
-                    .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                    .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
         }
     }
 
-    /**
-     * Verifies cross-team membership IDOR on {@code MESSAGE_FILE} upload policy is blocked with HTTP 400.
-     *
-     * <p><b>Request / Input:</b> Michael (Team 2 only, with Team 2 membership) requests a {@code MESSAGE_FILE}
-     * upload policy targeting Team 1 Channel 1 ({@code 7650002000001}).</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}.</p>
-     */
     @Test
-    void uploadPolicy_messageFile_crossTeamMembership_returns400() throws Exception {
+    void uploadPolicy_messageFile_crossTeamMembership_returns403() throws Exception {
         mockMvc.perform(post("/api/v1/private-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_MICHAEL_LEADER_T2)
                         .header("X-Membership-Id", SeedData.MBS_MICHAEL_TEAM2_LEADER)
@@ -242,8 +238,8 @@ class PrivateStorageControllerTest extends AbstractIntegrationTest {
                                 "contentType", "application/pdf",
                                 "channelId", SeedData.CHANNEL_T1_GENERAL
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
     }
 
     /**
@@ -310,19 +306,21 @@ class PrivateStorageControllerTest extends AbstractIntegrationTest {
         assertThat(downloaded.statusCode()).isEqualTo(200);
         assertThat(downloaded.body()).isEqualTo("secret-channel-file");
 
-        // Unauthorized Team 2 member rejected
+        // Unauthorized Team 2 member rejected with 403 FORBIDDEN
         mockMvc.perform(get("/api/v1/private-storage/download-url")
                         .header("X-User-Id", SeedData.USER_MICHAEL_LEADER_T2)
                         .header("X-Membership-Id", SeedData.MBS_MICHAEL_TEAM2_LEADER)
                         .param("objectName", key))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
-        // Path traversal rejected
+        // Path traversal rejected with 400 VALIDATION_ERROR
         mockMvc.perform(get("/api/v1/private-storage/download-url")
                         .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
                         .header("X-Membership-Id", SeedData.MBS_SARAH_TEAM1_LEADER)
                         .param("objectName", "channels/" + SeedData.CHANNEL_T1_GENERAL + "/../escape.txt"))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
     }
 
     /**
@@ -373,13 +371,14 @@ class PrivateStorageControllerTest extends AbstractIntegrationTest {
                 .andExpect(status().isPayloadTooLarge())
                 .andExpect(jsonPath("$.message").value("The number of objects exceeds the allowed limit (100)"));
 
-        // Mixed authorized + unauthorized session object -> entire batch fails 400
+        // Mixed authorized + unauthorized session object -> entire batch fails 403 FORBIDDEN
         String unauthorizedSessionKey = "sessions/" + SeedData.SESSION_MARCUS_MICHAEL + "/secret.pdf";
         mockMvc.perform(post("/api/v1/private-storage/batch-download-urls")
                         .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
                         .header("X-Membership-Id", SeedData.MBS_SARAH_TEAM1_LEADER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of("objectNames", List.of(k1, unauthorizedSessionKey)))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
     }
 }

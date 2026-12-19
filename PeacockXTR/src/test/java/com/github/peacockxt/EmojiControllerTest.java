@@ -51,21 +51,23 @@ class EmojiControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> All 3 return HTTP {@code 400 Bad Request} with corresponding messages.</p>
      */
     @Test
-    void getEmojis_nonMemberOrUnknownTeamOrUser_returns400() throws Exception {
+    void getEmojis_nonMemberOrUnknownTeamOrUser_returnsSemanticErrors() throws Exception {
         mockMvc.perform(get("/api/v1/teams/{teamId}/emojis", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-User-Id", SeedData.USER_MICHAEL_LEADER_T2))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("User does not belong to this team"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("You are not a member of this team"));
 
         mockMvc.perform(get("/api/v1/teams/{teamId}/emojis", SeedData.NON_EXISTENT_TEAM_ID)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("team does not exist"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Team not found"));
 
         mockMvc.perform(get("/api/v1/teams/{teamId}/emojis", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-User-Id", SeedData.NON_EXISTENT_USER_ID))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("user does not exist"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
     }
 
     /**
@@ -122,40 +124,33 @@ class EmojiControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} ({@code "emoji does not exist"}).</p>
      */
     @Test
-    void deleteEmoji_nonExistentEmojiName_returns400() throws Exception {
+    void deleteEmoji_nonExistentEmojiName_returns404() throws Exception {
         mockMvc.perform(delete("/api/v1/teams/{teamId}/emojis/{emojiName}",
                         SeedData.TEAM_PHOENIX_DEV, "does_not_exist")
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("emoji does not exist"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Emoji not found"));
     }
 
-    /**
-     * Verifies unauthorized users (non-member and {@code READER}) are rejected when attempting
-     * to delete a team's custom emojis, leaving database records intact.
-     *
-     * <p><b>Request / Input:</b>
-     * 1) Michael (NOT in Team 1) calls {@code DELETE /api/v1/teams/7650000000001/emojis/green_check};
-     * 2) Maya ({@code READER}) calls {@code DELETE /api/v1/teams/7650000000001/emojis/deploy_rocket}.</p>
-     * <p><b>Expected Output:</b> Both return HTTP {@code 400 Bad Request} with authorization error messages;
-     * zero emojis in Team 1 are marked {@code DELETED}.</p>
-     */
     @Test
-    void deleteEmoji_nonMemberAndReader_returns400AndPreservesEmojis() throws Exception {
+    void deleteEmoji_nonMemberAndReader_returns403AndPreservesEmojis() throws Exception {
         mockMvc.perform(delete("/api/v1/teams/{teamId}/emojis/{emojiName}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.EMOJI_T1_GREEN_CHECK)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MICHAEL_LEADER_T2))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("User does not belong to this team"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("You are not a member of this team"));
 
         mockMvc.perform(delete("/api/v1/teams/{teamId}/emojis/{emojiName}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.EMOJI_T1_DEPLOY_ROCKET)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MAYA_READER))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("User does not have permission to delete emojis"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("Readers do not have write permission"));
 
         Integer deletedCount = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM `custom_emoji` WHERE team_id = ? AND status = 'DELETED'",
@@ -163,19 +158,8 @@ class EmojiControllerTest extends AbstractIntegrationTest {
         assertThat(deletedCount).isZero();
     }
 
-    /**
-     * Verifies deleting an already soft-deleted emoji is rejected with HTTP 400 and the soft-deleted
-     * emoji name is immediately available again when requesting a new upload policy.
-     *
-     * <p><b>Request / Input:</b>
-     * 1) Delete {@code deploy_rocket} twice with two distinct idempotency keys;
-     * 2) Request {@code POST /api/v1/public-storage/upload-policy} for {@code SERVER_EMOJI} named {@code deploy_rocket}.</p>
-     * <p><b>Expected Output:</b> First delete returns HTTP {@code 204 No Content}; second delete returns
-     * HTTP {@code 400 Bad Request} ({@code "emoji does not exist"}); upload policy request succeeds with
-     * HTTP {@code 200 OK}.</p>
-     */
     @Test
-    void deleteEmoji_doubleDelete_returns400AndAllowsNameReuse() throws Exception {
+    void deleteEmoji_doubleDelete_returns404AndAllowsNameReuse() throws Exception {
         mockMvc.perform(delete("/api/v1/teams/{teamId}/emojis/{emojiName}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.EMOJI_T1_DEPLOY_ROCKET)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -186,8 +170,9 @@ class EmojiControllerTest extends AbstractIntegrationTest {
                         SeedData.TEAM_PHOENIX_DEV, SeedData.EMOJI_T1_DEPLOY_ROCKET)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("emoji does not exist"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Emoji not found"));
 
         mockMvc.perform(post("/api/v1/public-storage/upload-policy")
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)

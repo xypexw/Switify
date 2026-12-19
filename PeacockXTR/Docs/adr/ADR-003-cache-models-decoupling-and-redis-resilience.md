@@ -21,7 +21,7 @@ Created a single dedicated package `com.github.peacockxt.infrastructure.cache.mo
 - `CacheUser`, `CacheTeam`, `CacheMembership`, `CacheChannel`, `CacheMessage`, `CachePrivateSession`, `CacheDirectMessage`, `CachePost`, `CacheComment`, `CacheEvent`, `CacheCustomEmoji`.
 - `RedisConfig` defines a dedicated typed `RedisTemplate<String, Cache*>` bean per model using `Jackson2JsonRedisSerializer<>(redisMapper, Cache*.class)` with `StringRedisSerializer` for keys/hash-keys. `Hibernate6Module` is completely removed from `RedisConfig`.
 - `JacksonConfig` registers `BlackbirdModule` and `JavaTimeModule`, disables `SerializationFeature.WRITE_DATES_AS_TIMESTAMPS` (ISO-8601 date/time strings), and disables `FAIL_ON_UNKNOWN_PROPERTIES`.
-- `CacheUser` intentionally stores the Argon2id `password` hash (accepted per BFF trust model).
+- `CacheUser` intentionally **omits** the Argon2id `password` hash (`UserProvider.toCacheUser` leaves `password` null so credential hashes are never persisted into Redis).
 
 ### 2. Circuit Breaker & Split Write/Invalidate Semantics (`RedisOperationGuard`)
 All Redis DAO operations pass through `RedisOperationGuard`:

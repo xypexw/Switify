@@ -3,23 +3,21 @@ package com.github.peacockxt.service.storage;
 import com.github.peacockxt.dto.event.EmojiPayload;
 import com.github.peacockxt.dto.event.InternalEvent;
 import com.github.peacockxt.dto.response.EmojiResponse;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.EmojiRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheCustomEmoji;
-import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
+import com.github.peacockxt.infrastructure.constants.RealtimeEvent;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.infrastructure.storage.PublicStorageUploader;
 import com.github.peacockxt.models.CustomEmoji;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.CustomEmojiRepository;
 import com.github.peacockxt.repository.implementation.TeamRepository;
+import com.github.peacockxt.security.guard.AccessGuard;
 import com.github.peacockxt.service.RedisRetryManager;
 import com.github.peacockxt.service.SnowflakeIdGenerator;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.TeamPermission;
-import com.github.peacockxt.service.provider.TeamProvider;
-import com.github.peacockxt.service.provider.UserProvider;
-import lombok.AllArgsConstructor;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,7 +29,7 @@ import java.util.List;
 import java.util.Map;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 @Slf4j
 public class EmojiService {
 
@@ -39,30 +37,18 @@ public class EmojiService {
     private final CustomEmojiRepository customEmojiRepository;
     private final TeamRepository teamRepository;
     private final LocalEventDispatcher localEventDispatcher;
-    private final TeamProvider teamProvider;
-    private final UserProvider userProvider;
-    private final MembershipProvider membershipProvider;
+    private final AccessGuard accessGuard;
     private final RedisRetryManager redisRetryManager;
     private final SnowflakeIdGenerator snowflakeIdGenerator;
     private final PublicStorageUploader publicStorageUploader;
-    private final TeamPermission teamPermission;
-    private final String DEFAULT_STATUS = "DEFAULT";
-    private final String DELETED_STATUS = "DELETED";
-    private final String CREATE_EVENT = "CREATE_EMOJI";
-    private final String DELETE_EVENT = "DELETE_EMOJI";
 
     @Transactional
     public void createEmoji(Long teamId, Long userId, String name, String objectKey) {
-        if (!teamProvider.hasTeam(teamId)) {
-            throw new BusinessLogicException("team does not exist");
-        }
-        if (!userProvider.hasUser(userId)) {
-            throw new BusinessLogicException("user does not exist");
-        }
+        accessGuard.requireTeamWriter(userId, teamId);
 
         customEmojiRepository.findDeletedEmoji(teamId, name).ifPresent(deleted -> {
             customEmojiRepository.delete(deleted);
-            customEmojiRepository.flush(); // Must flush to force Hibernate to run DELETE before INSERT
+            customEmojiRepository.flush();
         });
 
         CustomEmoji customEmoji = new CustomEmoji();
@@ -72,51 +58,47 @@ public class EmojiService {
         customEmoji.setTeamId(teamId);
         customEmoji.setImageUrl(objectKey);
         customEmoji.setEmojiName(name);
-        customEmoji.setStatus(DEFAULT_STATUS);
+        customEmoji.setStatus(EntityStatus.DEFAULT.getValue());
         customEmojiRepository.save(customEmoji);
 
-        EmojiPayload payload = EmojiPayload.builder().emojiId(customEmoji.getEmojiId())
+        EmojiPayload payload = EmojiPayload.builder()
+                .emojiId(customEmoji.getEmojiId())
                 .imageUrl(customEmoji.getImageUrl())
-                .status(DEFAULT_STATUS).build();
+                .status(EntityStatus.DEFAULT.getValue())
+                .build();
 
-        localEventDispatcher.dispatchToRabbitMQ(InternalEvent.<EmojiPayload>builder().payload(payload)
-                .eventType(CREATE_EVENT).destination(WebsocketDestination.TEAM.getDestination(teamId)).build());
+        localEventDispatcher.dispatchToRabbitMQ(InternalEvent.<EmojiPayload>builder()
+                .payload(payload)
+                .eventType(RealtimeEvent.CREATE_EMOJI.getEventName())
+                .destination(WebsocketDestination.TEAM.getDestination(teamId))
+                .build());
 
-        CacheCustomEmoji cacheEmoji = toCacheEmoji(customEmoji);
-        executeAfterCommit(() -> emojiRedisDao.saveEmoji(teamId, cacheEmoji));
+        executeAfterCommit(() -> emojiRedisDao.deleteAllTeamEmojis(teamId));
     }
 
     @Transactional
     public void deleteEmoji(Long teamId, Long userId, String emojiName) {
-        if (!teamProvider.hasTeam(teamId)) {
-            throw new BusinessLogicException("team does not exist");
-        }
-        if (!userProvider.hasUser(userId)) {
-            throw new BusinessLogicException("user does not exist");
-        }
-        CacheMembership membership = membershipProvider.getMembershipByUserAndTeam(userId, teamId);
-        if ( membership == null) {
-            throw new BusinessLogicException("User does not belong to this team");
-        }
-
-        if ("READER".equals(membership.getRole())){
-            throw new BusinessLogicException("User does not have permission to delete emojis");
-        }
+        accessGuard.requireTeamWriter(userId, teamId);
 
         CustomEmoji customEmoji = customEmojiRepository.getCustomEmojiByTeamIdAndEmojiName(teamId, emojiName);
         if (customEmoji == null) {
-            throw new BusinessLogicException("emoji does not exist");
+            throw AppException.notFound("Emoji not found");
         }
 
-
         String oldImageUrl = customEmoji.getImageUrl();
-        customEmoji.setStatus(DELETED_STATUS);
+        customEmoji.setStatus(EntityStatus.DELETED.getValue());
         customEmojiRepository.save(customEmoji);
 
-        EmojiPayload payload = EmojiPayload.builder().emojiId(customEmoji.getEmojiId()).status(DELETED_STATUS).build();
+        EmojiPayload payload = EmojiPayload.builder()
+                .emojiId(customEmoji.getEmojiId())
+                .status(EntityStatus.DELETED.getValue())
+                .build();
 
-        localEventDispatcher.dispatchToRabbitMQ(InternalEvent.<EmojiPayload>builder().payload(payload)
-                .eventType(DELETE_EVENT).destination(WebsocketDestination.TEAM.getDestination(teamId)).build());
+        localEventDispatcher.dispatchToRabbitMQ(InternalEvent.<EmojiPayload>builder()
+                .payload(payload)
+                .eventType(RealtimeEvent.DELETE_EMOJI.getEventName())
+                .destination(WebsocketDestination.TEAM.getDestination(teamId))
+                .build());
 
         executeAfterCommit(() -> {
             emojiRedisDao.deleteEmoji(teamId, emojiName);
@@ -127,15 +109,7 @@ public class EmojiService {
     }
 
     public List<EmojiResponse> getAllCustomEmojisOfTeam(Long teamId, Long userId) {
-        if (!teamProvider.hasTeam(teamId)) {
-            throw new BusinessLogicException("team does not exist");
-        }
-        if (!userProvider.hasUser(userId)) {
-            throw new BusinessLogicException("user does not exist");
-        }
-        if (membershipProvider.getMembershipByUserAndTeam(userId, teamId) == null) {
-            throw new BusinessLogicException("User does not belong to this team");
-        }
+        accessGuard.requireTeamMember(userId, teamId);
 
         Map<String, CacheCustomEmoji> map = emojiRedisDao.getAllEmojis(teamId);
         if (map != null && !map.isEmpty()) {
@@ -143,7 +117,7 @@ public class EmojiService {
             return emojiResponsesBuilder(emojis);
         }
 
-        List<CustomEmoji> customEmojiList = customEmojiRepository.getCustomEmojisByTeamId(teamId, DEFAULT_STATUS);
+        List<CustomEmoji> customEmojiList = customEmojiRepository.getCustomEmojisByTeamId(teamId, EntityStatus.DEFAULT.getValue());
         List<CacheCustomEmoji> cacheEmojis = new ArrayList<>(customEmojiList.size());
         for (CustomEmoji entity : customEmojiList) {
             cacheEmojis.add(toCacheEmoji(entity));
@@ -175,7 +149,7 @@ public class EmojiService {
     List<EmojiResponse> emojiResponsesBuilder(List<CacheCustomEmoji> customEmojiList) {
         List<EmojiResponse> emojiResponses = new ArrayList<>();
         for (CacheCustomEmoji customEmoji : customEmojiList) {
-            if (customEmoji == null || DELETED_STATUS.equals(customEmoji.getStatus())) {
+            if (customEmoji == null || EntityStatus.DELETED.matches(customEmoji.getStatus())) {
                 continue;
             }
             EmojiResponse emojiResponse = new EmojiResponse();

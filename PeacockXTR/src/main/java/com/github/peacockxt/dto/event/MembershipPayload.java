@@ -27,5 +27,6 @@ public class MembershipPayload {
     private Long teamId;
 
     private String role;
+    private String status;
     private LocalDateTime joinedAt;
 }

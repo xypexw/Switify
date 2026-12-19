@@ -4,6 +4,8 @@ import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
 import com.github.peacockxt.infrastructure.constants.RedisKey;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
@@ -14,8 +16,28 @@ import java.util.concurrent.ThreadLocalRandom;
 @RequiredArgsConstructor
 public class MembershipRedisDao {
 
-    private final RedisTemplate<String, Long> longRedisTemplate;
+    private static final DefaultRedisScript<Long> ADD_IF_EXISTS_SCRIPT = new DefaultRedisScript<>(
+            "if redis.call('EXISTS', KEYS[1]) == 1 then " +
+                    "  redis.call('SADD', KEYS[1], ARGV[1]); " +
+                    "  redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2])); " +
+                    "  return 1; " +
+                    "end; " +
+                    "return 0;",
+            Long.class
+    );
+
+    private static final DefaultRedisScript<Long> REPLACE_SET_SCRIPT = new DefaultRedisScript<>(
+            "redis.call('DEL', KEYS[1]); " +
+                    "for i = 2, #ARGV, 500 do " +
+                    "  redis.call('SADD', KEYS[1], unpack(ARGV, i, math.min(i + 499, #ARGV))); " +
+                    "end; " +
+                    "redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1])); " +
+                    "return 1;",
+            Long.class
+    );
+
     private final RedisTemplate<String, CacheMembership> membershipRedisTemplate;
+    private final StringRedisTemplate stringRedisTemplate;
     private final RedisBatch redisBatch;
     private final RedisOperationGuard redisGuard;
 
@@ -24,222 +46,230 @@ public class MembershipRedisDao {
         return baseTtl.plusSeconds(ThreadLocalRandom.current().nextLong(1800));
     }
 
-    public void saveMembershipInfo(CacheMembership membership) {
-        if (membership == null || membership.getMembershipId() == null) return;
-        redisGuard.safeWrite(() -> membershipRedisTemplate.opsForValue().set(
-                        RedisKey.MBS_INFO.build(membership.getMembershipId()),
-                        membership,
-                        addJitter(RedisKey.MBS_INFO.getTtl())
-                ),
-                "saveMembershipInfo for ID: " + membership.getMembershipId()
+    private Set<Long> parseLongSet(Set<String> raw) {
+        if (raw == null || raw.isEmpty()) return Collections.emptySet();
+        Set<Long> result = new LinkedHashSet<>(raw.size());
+        for (String s : raw) {
+            result.add(Long.parseLong(s));
+        }
+        return result;
+    }
+
+    private void replaceSetAtomically(String key, List<Long> ids, Duration baseTtl) {
+        List<String> validIds = ids.stream()
+                .filter(Objects::nonNull)
+                .map(String::valueOf)
+                .toList();
+        if (validIds.isEmpty()) return;
+
+        Object[] args = new Object[validIds.size() + 1];
+        args[0] = String.valueOf(addJitter(baseTtl).getSeconds());
+        for (int i = 0; i < validIds.size(); i++) {
+            args[i + 1] = validIds.get(i);
+        }
+        stringRedisTemplate.execute(REPLACE_SET_SCRIPT, Collections.singletonList(key), args);
+    }
+
+    // ================= Entity Cache (USER_TEAM_MBS) =================
+
+    public CacheMembership getMembershipByUserAndTeam(Long userId, Long teamId) {
+        if (userId == null || teamId == null) return null;
+        return redisGuard.safeRead(
+                () -> membershipRedisTemplate.opsForValue().get(RedisKey.USER_TEAM_MBS.build(userId, teamId)),
+                null,
+                "getMembershipByUserAndTeam [User: " + userId + ", Team: " + teamId + "]"
         );
     }
 
-    public void addMembershipToTeam(Long membershipId, Long teamId) {
-        if (membershipId == null || teamId == null) return;
-        redisGuard.safeWrite(
-                () -> {
-                    String key = RedisKey.MBS_IN_TEAMS.build(teamId);
-                    longRedisTemplate.opsForSet().add(key, membershipId);
-                    longRedisTemplate.expire(key, addJitter(RedisKey.MBS_IN_TEAMS.getTtl()));
-                },
-                "addMembershipToTeam [Membership: " + membershipId + " -> Team: " + teamId + "]"
-        );
-    }
-
-    public void addMembershipToUser(Long membershipId, Long userId) {
-        if (membershipId == null || userId == null) return;
-        redisGuard.safeWrite(
-                () -> {
-                    String key = RedisKey.USER_MBS.build(userId);
-                    longRedisTemplate.opsForSet().add(key, membershipId);
-                    longRedisTemplate.expire(key, addJitter(RedisKey.USER_MBS.getTtl()));
-                },
-                "addMembershipToUser [Membership: " + membershipId + " -> User: " + userId + "]"
-        );
-    }
-
-    public Set<Long> getAllMembershipIdsInTeam(Long teamId) {
-        if (teamId == null) return Collections.emptySet();
+    public List<CacheMembership> getMembershipsByUserAndTeams(Long userId, List<Long> teamIds) {
+        if (userId == null || teamIds == null || teamIds.isEmpty()) return Collections.emptyList();
         return redisGuard.safeRead(
                 () -> {
-                    Set<Long> result = longRedisTemplate.opsForSet().members(RedisKey.MBS_IN_TEAMS.build(teamId));
-                    return result == null ? Collections.emptySet() : result;
-                },
-                Collections.emptySet(),
-                "getAllMembershipIdsInTeam for Team: " + teamId
-        );
-    }
-
-    public Set<Long> getAllMembershipIdsFromMember(Long userId) {
-        if (userId == null) return Collections.emptySet();
-        return redisGuard.safeRead(
-                () -> {
-                    Set<Long> result = longRedisTemplate.opsForSet().members(RedisKey.USER_MBS.build(userId));
-                    return result == null ? Collections.emptySet() : result;
-                },
-                Collections.emptySet(),
-                "getAllMembershipIdsFromMember for User: " + userId
-        );
-    }
-
-    public void removeMembershipFromTeam(Long membershipId, Long teamId) {
-        if (membershipId == null || teamId == null) return;
-        redisGuard.safeInvalidate(
-                () -> longRedisTemplate.opsForSet().remove(RedisKey.MBS_IN_TEAMS.build(teamId), membershipId),
-                "removeMembershipFromTeam [Membership: " + membershipId + " from Team: " + teamId + "]"
-        );
-    }
-
-    public void removeMembershipFromMember(Long membershipId, Long userId) {
-        if (membershipId == null || userId == null) return;
-        redisGuard.safeInvalidate(
-                () -> longRedisTemplate.opsForSet().remove(RedisKey.USER_MBS.build(userId), membershipId),
-                "removeMembershipFromMember [Membership: " + membershipId + " from User: " + userId + "]"
-        );
-    }
-
-    public boolean hasMembershipInfo(Long membershipId) {
-        if (membershipId == null) return false;
-        return Boolean.TRUE.equals(redisGuard.safeRead(
-                () -> membershipRedisTemplate.hasKey(RedisKey.MBS_INFO.build(membershipId)),
-                false,
-                "hasMembershipInfo for ID: " + membershipId
-        ));
-    }
-
-    public boolean hasMembershipIndexTeamKey(Long teamId) {
-        if (teamId == null) return false;
-        return Boolean.TRUE.equals(redisGuard.safeRead(
-                () -> longRedisTemplate.hasKey(RedisKey.MBS_IN_TEAMS.build(teamId)),
-                false,
-                "hasMembershipInTeamKey for ID: " + teamId
-        ));
-    }
-
-    public boolean hasMembershipIndexUserKey(Long userId) {
-        if (userId == null) return false;
-        return Boolean.TRUE.equals(redisGuard.safeRead(
-                () -> longRedisTemplate.hasKey(RedisKey.USER_MBS.build(userId)),
-                false,
-                "hasUserMembershipsKey for ID: " + userId
-        ));
-    }
-
-    // ================= Batch Operations =================
-
-    public List<CacheMembership> getMembershipBatch(List<Long> membershipIds) {
-        if (membershipIds == null || membershipIds.isEmpty()) return Collections.emptyList();
-
-        return redisGuard.safeRead(
-                () -> {
-                    List<String> keys = membershipIds.stream().map(RedisKey.MBS_INFO::build).toList();
+                    List<String> keys = teamIds.stream()
+                            .filter(Objects::nonNull)
+                            .map(teamId -> RedisKey.USER_TEAM_MBS.build(userId, teamId))
+                            .toList();
+                    if (keys.isEmpty()) return Collections.emptyList();
                     List<CacheMembership> result = membershipRedisTemplate.opsForValue().multiGet(keys);
                     return (result == null || result.isEmpty()) ? Collections.emptyList() : result;
                 },
                 Collections.emptyList(),
-                "getMembershipBatch for " + membershipIds.size() + " IDs"
+                "getMembershipsByUserAndTeams [User: " + userId + ", size: " + teamIds.size() + "]"
         );
     }
 
-    public CacheMembership getMembership(Long membershipId) {
-        if (membershipId == null) return null;
+    public List<CacheMembership> getMembershipsByUsersAndTeam(List<Long> userIds, Long teamId) {
+        if (teamId == null || userIds == null || userIds.isEmpty()) return Collections.emptyList();
         return redisGuard.safeRead(
-                () -> membershipRedisTemplate.opsForValue().get(RedisKey.MBS_INFO.build(membershipId)),
-                null,
-                "getMembership for ID: " + membershipId
+                () -> {
+                    List<String> keys = userIds.stream()
+                            .filter(Objects::nonNull)
+                            .map(userId -> RedisKey.USER_TEAM_MBS.build(userId, teamId))
+                            .toList();
+                    if (keys.isEmpty()) return Collections.emptyList();
+                    List<CacheMembership> result = membershipRedisTemplate.opsForValue().multiGet(keys);
+                    return (result == null || result.isEmpty()) ? Collections.emptyList() : result;
+                },
+                Collections.emptyList(),
+                "getMembershipsByUsersAndTeam [Team: " + teamId + ", size: " + userIds.size() + "]"
         );
     }
 
-    public void removeMembershipIdInManyMembersInTeam(List<CacheMembership> memberships) {
-        if (memberships == null || memberships.isEmpty()) return;
+    public void saveMembershipByUserAndTeam(CacheMembership membership) {
+        if (membership == null || membership.getUserId() == null || membership.getTeamId() == null) return;
+        redisGuard.safeWrite(
+                () -> membershipRedisTemplate.opsForValue().set(
+                        RedisKey.USER_TEAM_MBS.build(membership.getUserId(), membership.getTeamId()),
+                        membership,
+                        addJitter(RedisKey.USER_TEAM_MBS.getTtl())
+                ),
+                "saveMembershipByUserAndTeam [User: " + membership.getUserId() + ", Team: " + membership.getTeamId() + "]"
+        );
+    }
 
-        redisGuard.safeInvalidate(
+    public void saveMembershipByUserAndTeamBatch(List<CacheMembership> memberships) {
+        if (memberships == null || memberships.isEmpty()) return;
+        redisGuard.safeWrite(
                 () -> {
-                    Map<String, Long> keyToMembershipIdMap = new HashMap<>();
-                    for (CacheMembership membership : memberships) {
-                        if (membership != null && membership.getUserId() != null && membership.getMembershipId() != null) {
-                            String key = RedisKey.USER_MBS.build(membership.getUserId());
-                            keyToMembershipIdMap.put(key, membership.getMembershipId());
+                    Map<String, CacheMembership> membershipMap = new HashMap<>(memberships.size());
+                    for (CacheMembership m : memberships) {
+                        if (m != null && m.getUserId() != null && m.getTeamId() != null) {
+                            membershipMap.put(RedisKey.USER_TEAM_MBS.build(m.getUserId(), m.getTeamId()), m);
                         }
                     }
-                    redisBatch.multiSetRemovePairs(longRedisTemplate, keyToMembershipIdMap);
+                    redisBatch.multiSetWithTtl(
+                            membershipRedisTemplate,
+                            membershipMap,
+                            addJitter(RedisKey.USER_TEAM_MBS.getTtl())
+                    );
                 },
-                "removeMembershipIdInManyMembersInTeam for " + memberships.size() + " memberships"
+                "saveMembershipByUserAndTeamBatch for " + memberships.size() + " Memberships"
         );
     }
 
-    public void removeMembershipInfo(Long membershipId) {
-        if (membershipId == null) return;
+    public void removeMembershipByUserAndTeam(Long userId, Long teamId) {
+        if (userId == null || teamId == null) return;
         redisGuard.safeInvalidate(
-                () -> membershipRedisTemplate.delete(RedisKey.MBS_INFO.build(membershipId)),
-                "removeMembershipInfo for ID: " + membershipId
+                () -> membershipRedisTemplate.delete(RedisKey.USER_TEAM_MBS.build(userId, teamId)),
+                "removeMembershipByUserAndTeam [User: " + userId + ", Team: " + teamId + "]"
         );
     }
 
-    public void saveAllMembershipIdsToTeam(List<Long> membershipIds, Long teamId) {
-        if (teamId == null || membershipIds == null || membershipIds.isEmpty()) return;
-
-        redisGuard.safeWrite(
-                () -> {
-                    String key = RedisKey.MBS_IN_TEAMS.build(teamId);
-                    Long[] idsArray = membershipIds.toArray(new Long[0]);
-                    longRedisTemplate.opsForSet().add(key, idsArray);
-                    longRedisTemplate.expire(key, addJitter(RedisKey.MBS_IN_TEAMS.getTtl()));
-                },
-                "saveAllMembershipIdsToTeam for Team: " + teamId + " (" + membershipIds.size() + " IDs)"
-        );
-    }
-
-    public void saveAllMembershipIdsToUser(List<Long> membershipIds, Long userId) {
-        if (userId == null || membershipIds == null || membershipIds.isEmpty()) return;
-
-        redisGuard.safeWrite(
-                () -> {
-                    String key = RedisKey.USER_MBS.build(userId);
-                    Long[] idsArray = membershipIds.toArray(new Long[0]);
-                    longRedisTemplate.opsForSet().add(key, idsArray);
-                    longRedisTemplate.expire(key, addJitter(RedisKey.USER_MBS.getTtl()));
-                },
-                "saveAllMembershipIdsToUser for User: " + userId + " (" + membershipIds.size() + " IDs)"
-        );
-    }
-
-    public void removeMembershipInfoBatch(List<Long> membershipIds) {
-        if (membershipIds == null || membershipIds.isEmpty()) return;
-
+    public void removeMembershipByUserAndTeamBatch(Long teamId, List<Long> userIds) {
+        if (teamId == null || userIds == null || userIds.isEmpty()) return;
         redisGuard.safeInvalidate(
                 () -> {
-                    List<String> keys = membershipIds.stream().map(RedisKey.MBS_INFO::build).toList();
-                    membershipRedisTemplate.delete(keys);
+                    List<String> keys = userIds.stream()
+                            .filter(Objects::nonNull)
+                            .map(userId -> RedisKey.USER_TEAM_MBS.build(userId, teamId))
+                            .toList();
+                    if (!keys.isEmpty()) {
+                        membershipRedisTemplate.delete(keys);
+                    }
                 },
-                "removeMembershipInfoBatch for " + membershipIds.size() + " Memberships"
+                "removeMembershipByUserAndTeamBatch [Team: " + teamId + ", size: " + userIds.size() + "]"
+        );
+    }
+
+    // ================= Index Sets (MBS_IN_TEAMS = userIds, USER_MBS = teamIds) =================
+
+    public void addUserToTeamIndex(Long userId, Long teamId) {
+        if (userId == null || teamId == null) return;
+        redisGuard.safeWrite(
+                () -> stringRedisTemplate.execute(
+                        ADD_IF_EXISTS_SCRIPT,
+                        Collections.singletonList(RedisKey.MBS_IN_TEAMS.build(teamId)),
+                        String.valueOf(userId),
+                        String.valueOf(addJitter(RedisKey.MBS_IN_TEAMS.getTtl()).getSeconds())
+                ),
+                "addUserToTeamIndex [User: " + userId + " -> Team: " + teamId + "]"
+        );
+    }
+
+    public void addTeamToUserIndex(Long teamId, Long userId) {
+        if (teamId == null || userId == null) return;
+        redisGuard.safeWrite(
+                () -> stringRedisTemplate.execute(
+                        ADD_IF_EXISTS_SCRIPT,
+                        Collections.singletonList(RedisKey.USER_MBS.build(userId)),
+                        String.valueOf(teamId),
+                        String.valueOf(addJitter(RedisKey.USER_MBS.getTtl()).getSeconds())
+                ),
+                "addTeamToUserIndex [Team: " + teamId + " -> User: " + userId + "]"
+        );
+    }
+
+    public Set<Long> getAllUserIdsInTeam(Long teamId) {
+        if (teamId == null) return Collections.emptySet();
+        return redisGuard.safeRead(
+                () -> parseLongSet(stringRedisTemplate.opsForSet().members(RedisKey.MBS_IN_TEAMS.build(teamId))),
+                Collections.emptySet(),
+                "getAllUserIdsInTeam for Team: " + teamId
+        );
+    }
+
+    public Set<Long> getAllTeamIdsOfUser(Long userId) {
+        if (userId == null) return Collections.emptySet();
+        return redisGuard.safeRead(
+                () -> parseLongSet(stringRedisTemplate.opsForSet().members(RedisKey.USER_MBS.build(userId))),
+                Collections.emptySet(),
+                "getAllTeamIdsOfUser for User: " + userId
+        );
+    }
+
+    public void removeUserFromTeamIndex(Long userId, Long teamId) {
+        if (userId == null || teamId == null) return;
+        redisGuard.safeInvalidate(
+                () -> stringRedisTemplate.opsForSet().remove(RedisKey.MBS_IN_TEAMS.build(teamId), String.valueOf(userId)),
+                "removeUserFromTeamIndex [User: " + userId + " from Team: " + teamId + "]"
+        );
+    }
+
+    public void removeTeamFromUserIndex(Long teamId, Long userId) {
+        if (teamId == null || userId == null) return;
+        redisGuard.safeInvalidate(
+                () -> stringRedisTemplate.opsForSet().remove(RedisKey.USER_MBS.build(userId), String.valueOf(teamId)),
+                "removeTeamFromUserIndex [Team: " + teamId + " from User: " + userId + "]"
+        );
+    }
+
+    public void removeTeamFromUsersBatch(Long teamId, List<Long> userIds) {
+        if (teamId == null || userIds == null || userIds.isEmpty()) return;
+        redisGuard.safeInvalidate(
+                () -> {
+                    List<String> keys = userIds.stream()
+                            .filter(Objects::nonNull)
+                            .map(RedisKey.USER_MBS::build)
+                            .toList();
+                    if (!keys.isEmpty()) {
+                        redisBatch.multiSetRemove(stringRedisTemplate, keys, String.valueOf(teamId));
+                    }
+                },
+                "removeTeamFromUsersBatch [Team: " + teamId + ", size: " + userIds.size() + "]"
+        );
+    }
+
+    public void saveAllUserIdsToTeam(List<Long> userIds, Long teamId) {
+        if (teamId == null || userIds == null || userIds.isEmpty()) return;
+        redisGuard.safeWrite(
+                () -> replaceSetAtomically(RedisKey.MBS_IN_TEAMS.build(teamId), userIds, RedisKey.MBS_IN_TEAMS.getTtl()),
+                "saveAllUserIdsToTeam for Team: " + teamId + " (" + userIds.size() + " IDs)"
+        );
+    }
+
+    public void saveAllTeamIdsToUser(List<Long> teamIds, Long userId) {
+        if (userId == null || teamIds == null || teamIds.isEmpty()) return;
+        redisGuard.safeWrite(
+                () -> replaceSetAtomically(RedisKey.USER_MBS.build(userId), teamIds, RedisKey.USER_MBS.getTtl()),
+                "saveAllTeamIdsToUser for User: " + userId + " (" + teamIds.size() + " IDs)"
         );
     }
 
     public void deleteMembershipIndexTeamKey(Long teamId) {
         if (teamId == null) return;
-
         redisGuard.safeInvalidate(
-                () -> longRedisTemplate.delete(RedisKey.MBS_IN_TEAMS.build(teamId)),
+                () -> stringRedisTemplate.delete(RedisKey.MBS_IN_TEAMS.build(teamId)),
                 "deleteMembershipIndexTeamKey for Team: " + teamId
-        );
-    }
-
-    public void saveMembershipInfoBatch(List<CacheMembership> memberships) {
-        if (memberships == null || memberships.isEmpty()) return;
-
-        redisGuard.safeWrite(
-                () -> {
-                    Map<String, CacheMembership> membershipMap = new HashMap<>();
-                    for (CacheMembership membership : memberships) {
-                        if (membership != null && membership.getMembershipId() != null) {
-                            membershipMap.put(RedisKey.MBS_INFO.build(membership.getMembershipId()), membership);
-                        }
-                    }
-                    redisBatch.multiSetWithTtl(membershipRedisTemplate, membershipMap, addJitter(RedisKey.MBS_INFO.getTtl()));
-                },
-                "saveMembershipInfoBatch for " + memberships.size() + " Memberships"
         );
     }
 }

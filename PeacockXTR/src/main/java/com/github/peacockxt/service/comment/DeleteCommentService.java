@@ -2,19 +2,18 @@ package com.github.peacockxt.service.comment;
 
 import com.github.peacockxt.dto.event.CommentPayload;
 import com.github.peacockxt.dto.event.InternalEvent;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.CommentRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
-import com.github.peacockxt.infrastructure.cache.models.CachePost;
+import com.github.peacockxt.infrastructure.constants.RealtimeEvent;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.Comment;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
-import com.github.peacockxt.policy.CommentPolicy;
+import com.github.peacockxt.models.constant.EntityStatus;
+import com.github.peacockxt.models.constant.TeamRole;
 import com.github.peacockxt.repository.implementation.CommentRepository;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.PostProvider;
-import com.github.peacockxt.service.provider.TeamPermission;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -23,41 +22,41 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.time.LocalDateTime;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class DeleteCommentService {
+
+    private static final String DELETED_CONTENT = "COMMENT HAS BEEN DELETED";
 
     private final CommentRepository commentRepository;
     private final CommentRedisDao commentRedisDao;
-    private final PostProvider postProvider;
-    private final MembershipProvider membershipProvider;
-    private final TeamPermission teamPermission;
-    private final CommentPolicy commentPolicy;
+    private final AccessGuard accessGuard;
     private final LocalEventDispatcher localEventDispatcher;
 
-    private final String DELETED_CONTENT = "COMMENT HAS BEEN DELETED";
-    private final String DELETED_STATUS = "DELETED";
-    private final String EVENT_NAME = "DELETE_COMMENT";
-
     @Transactional
-    public void deleteComment(Long userId, Long membershipId, Long postId, Long commentId) {
+    public void deleteComment(Long userId, Long postId, Long commentId) {
+        CacheMembership membership = accessGuard.requirePostAccess(userId, postId, null, true).membership();
 
         Comment comment = commentRepository.getCommentByCommentId(commentId);
-        CachePost post = postProvider.getPost(postId);
-        CacheMembership membership = membershipProvider.getMembership(membershipId);
-        boolean isAdmin = (membership != null) && teamPermission.isTeamAdmin(membershipId, userId);
+        if (comment == null || !postId.equals(comment.getPostId())) {
+            throw AppException.notFound("Comment not found in this post");
+        }
+        if (EntityStatus.DELETED.matches(comment.getStatus())) {
+            throw AppException.conflict("Comment is already deleted");
+        }
 
-        // Centralize validation in CommentPolicy (checks post existence, cross-post ownership, and role/creator rights)
-        commentPolicy.validateDeleteComment(userId, membership, post, comment, isAdmin);
-
+        boolean isCreator = userId.equals(comment.getCreateBy());
+        if (!isCreator && !TeamRole.isTeamAdmin(membership.getRole())) {
+            throw AppException.forbidden("User must be Creator or Team Admin to delete this comment");
+        }
 
         comment.setContent(DELETED_CONTENT);
-        comment.setStatus(DELETED_STATUS);
+        comment.setStatus(EntityStatus.DELETED.getValue());
         comment.setUpdateAt(LocalDateTime.now());
         comment.setUpdateBy(userId);
 
         commentRepository.save(comment);
 
-        localEventDispatcher.dispatchToRabbitMQ(internalEventBuilder(comment, post.getPostId()));
+        localEventDispatcher.dispatchToRabbitMQ(internalEventBuilder(comment, postId));
 
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
@@ -77,7 +76,7 @@ public class DeleteCommentService {
                 .build();
 
         return InternalEvent.<CommentPayload>builder()
-                .eventType(EVENT_NAME)
+                .eventType(RealtimeEvent.DELETE_COMMENT.getEventName())
                 .payload(payload)
                 .destination(WebsocketDestination.POST.getDestination(postId))
                 .build();

@@ -3,7 +3,7 @@ package com.github.peacockxt.service.storage;
 import com.github.peacockxt.infrastructure.cache.UserSessionRedisDao;
 import com.github.peacockxt.infrastructure.storage.PublicStorageUploader;
 import com.github.peacockxt.models.User;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.repository.implementation.UserRepository;
 import com.github.peacockxt.service.RedisRetryManager;
 import lombok.AllArgsConstructor;
@@ -29,7 +29,7 @@ public class AvatarService {
     public void updateAvatarLink(String objectName, Long userId) {
         User user = userRepository.getUserByUserId(userId);
         if (user == null) {
-            throw new BusinessLogicException("User does not exist");
+            throw AppException.notFound("User does not exist");
         }
         String oldAvatarUrl = user.getAvatarUrl();
         user.setAvatarUrl(objectName);
@@ -45,7 +45,7 @@ public class AvatarService {
     public void deleteAvatarLink(Long userId) {
         User user = userRepository.getUserByUserId(userId);
         if (user == null) {
-            throw new BusinessLogicException("User does not exist");
+            throw AppException.notFound("User does not exist");
         }
         String oldAvatarUrl = user.getAvatarUrl();
         user.setAvatarUrl("");

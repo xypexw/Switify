@@ -6,6 +6,8 @@ import com.github.peacockxt.service.message.CreateMessageService;
 import com.github.peacockxt.service.message.DeleteMessageService;
 import com.github.peacockxt.service.message.EditMessageService;
 import com.github.peacockxt.service.message.ReadMessageService;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -25,45 +27,41 @@ public class MessageController {
     private final EditMessageService editMessageService;
     private final DeleteMessageService deleteMessageService;
 
-    // DTO Requests
-    public record CreateMessageRequest(String content, Long replyId) {}
-    public record EditMessageRequest(String content) {}
+    public record CreateMessageRequest(
+            @NotBlank(message = "Message content must not be null or blank")
+            String content,
+            Long replyId
+    ) {}
 
-    // --- GET: Retrieve message list ---
+    public record EditMessageRequest(
+            @NotBlank(message = "Message content must not be null or blank")
+            String content
+    ) {}
+
     @GetMapping
     public ResponseEntity<List<MessageResponse>> readMessages(
             @PathVariable Long channelId,
             @RequestParam(required = false) Long cursorId,
-            @RequestHeader("X-Membership-Id") Long membershipId
+            @RequestHeader(value = "X-User-Id", required = false) Long userId,
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId
     ) {
-        long startTime = System.currentTimeMillis();
-        List<MessageResponse> responses = readMessageService.readMessages(channelId, cursorId, membershipId);
-        log.debug("Read messages took {} ms", (System.currentTimeMillis() - startTime));
-
+        List<MessageResponse> responses = readMessageService.readMessages(channelId, cursorId, userId);
         return ResponseEntity.ok(responses);
     }
 
-    // --- POST: Create a new message ---
     @Idempotent
     @PostMapping
     public ResponseEntity<Void> createMessage(
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
             @PathVariable Long channelId,
             @RequestHeader("X-User-Id") Long senderId,
-            @RequestHeader("X-Membership-Id") Long membershipId,
-            @RequestBody CreateMessageRequest request
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
+            @Valid @RequestBody CreateMessageRequest request
     ) {
-        createMessageService.createMessage(
-                senderId,
-                request.content(),
-                request.replyId(),
-                channelId,
-                membershipId
-        );
+        createMessageService.createMessage(senderId, request.content(), request.replyId(), channelId);
         return ResponseEntity.status(HttpStatus.CREATED).build();
     }
 
-    // --- PUT: Edit message ---
     @Idempotent
     @PutMapping("/{messageId}")
     public ResponseEntity<Void> editMessage(
@@ -71,14 +69,13 @@ public class MessageController {
             @PathVariable Long channelId,
             @PathVariable Long messageId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestHeader("X-Membership-Id") Long membershipId,
-            @RequestBody EditMessageRequest request
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
+            @Valid @RequestBody EditMessageRequest request
     ) {
-        editMessageService.editMessage(messageId, request.content(), channelId, userId, membershipId);
+        editMessageService.editMessage(messageId, request.content(), channelId, userId);
         return ResponseEntity.ok().build();
     }
 
-    // --- DELETE: Delete message ---
     @Idempotent
     @DeleteMapping("/{messageId}")
     public ResponseEntity<Void> deleteMessage(
@@ -86,9 +83,9 @@ public class MessageController {
             @PathVariable Long channelId,
             @PathVariable Long messageId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestHeader("X-Membership-Id") Long membershipId
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId
     ) {
-        deleteMessageService.deleteMessage(channelId, messageId, userId, membershipId);
+        deleteMessageService.deleteMessage(channelId, messageId, userId);
         return ResponseEntity.ok().build();
     }
 }

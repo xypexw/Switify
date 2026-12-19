@@ -4,9 +4,10 @@ import com.github.peacockxt.dto.response.MessageResponse;
 import com.github.peacockxt.infrastructure.cache.MessageRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheMessage;
 import com.github.peacockxt.models.Message;
-import com.github.peacockxt.policy.MessagePolicy;
 import com.github.peacockxt.repository.implementation.MessageRepository;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import com.github.peacockxt.service.provider.MessageProvider;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -15,21 +16,22 @@ import org.springframework.stereotype.Service;
 import java.util.*;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 @Slf4j
 public class ReadMessageService {
 
     private final MessageRepository messageRepository;
     private final MessageRedisDao messageRedisDao;
-    private final MessagePolicy messagePolicy;
+    private final AccessGuard accessGuard;
 
-    private final int limitIndexPageForCacheMiss = 300;
-    private final Pageable limitIndexProvider = PageRequest.of(0, limitIndexPageForCacheMiss);
-    private final int limitIndexAndValue = 30;
-    private final Pageable limitPageProvider = PageRequest.of(0, limitIndexAndValue);
+    private static final int LIMIT_INDEX_CACHE_MISS = 300;
+    private static final Pageable LIMIT_INDEX_PROVIDER = PageRequest.of(0, LIMIT_INDEX_CACHE_MISS);
+    private static final int LIMIT_PAGE_SIZE = 30;
+    private static final Pageable LIMIT_PAGE_PROVIDER = PageRequest.of(0, LIMIT_PAGE_SIZE);
 
-    public List<MessageResponse> readMessages(Long channelId, Long cursorId, Long membershipId) {
-        messagePolicy.validateCanReadMessage(channelId, membershipId);
+    public List<MessageResponse> readMessages(Long channelId, Long cursorId, Long userId) {
+        accessGuard.requireChannelAccess(userId, channelId, null, false);
+
         List<Long> messageIndex = getMessageIndex(channelId, cursorId);
         if (messageIndex.isEmpty()) {
             return Collections.emptyList();
@@ -41,20 +43,20 @@ public class ReadMessageService {
     }
 
     private List<Long> getMessageIndex(Long channelId, Long cursorId) {
-        Set<Long> messageIds = messageRedisDao.getMessageIdsBeforeCursor(channelId, cursorId, limitIndexAndValue);
+        Set<Long> messageIds = messageRedisDao.getMessageIdsBeforeCursor(channelId, cursorId, LIMIT_PAGE_SIZE);
         if (messageIds != null && !messageIds.isEmpty()) {
             return new ArrayList<>(messageIds);
         }
 
         if (cursorId == null) {
-            List<Long> indexes = messageRepository.getMessageIdsByCursorId(channelId, Long.MAX_VALUE, limitIndexProvider);
+            List<Long> indexes = messageRepository.getMessageIdsByCursorId(channelId, Long.MAX_VALUE, LIMIT_INDEX_PROVIDER);
             if (indexes == null || indexes.isEmpty()) {
                 return Collections.emptyList();
             }
             messageRedisDao.saveMessageIdsBatch(channelId, indexes);
-            return indexes.subList(0, Math.min(limitIndexAndValue, indexes.size()));
+            return indexes.subList(0, Math.min(LIMIT_PAGE_SIZE, indexes.size()));
         } else {
-            List<Long> indexes = messageRepository.getMessageIdsByCursorId(channelId, cursorId, limitPageProvider);
+            List<Long> indexes = messageRepository.getMessageIdsByCursorId(channelId, cursorId, LIMIT_PAGE_PROVIDER);
             return (indexes == null) ? Collections.emptyList() : indexes;
         }
     }
@@ -68,8 +70,7 @@ public class ReadMessageService {
         Map<Long, CacheMessage> messagePool = new HashMap<>(messageIds.size());
         if (cached != null) {
             for (CacheMessage m : cached) {
-                // Defense-in-depth: prevent cross-channel cache leaks if a replyToId references another channel
-                if (m != null && Objects.equals(channelId, m.getChannelId()) ) {
+                if (m != null && Objects.equals(channelId, m.getChannelId())) {
                     messagePool.put(m.getMessageId(), m);
                 }
             }
@@ -86,7 +87,7 @@ public class ReadMessageService {
             List<Message> fromDb = messageRepository.getMessagesByListOfMessageId(channelId, missingIds);
             List<CacheMessage> toCache = new ArrayList<>(fromDb.size());
             for (Message entity : fromDb) {
-                CacheMessage cacheMessage = toCacheMessage(entity);
+                CacheMessage cacheMessage = MessageProvider.toCacheMessage(entity);
                 messagePool.put(cacheMessage.getMessageId(), cacheMessage);
                 toCache.add(cacheMessage);
             }
@@ -148,18 +149,5 @@ public class ReadMessageService {
             result.add(temporary);
         }
         return result;
-    }
-
-    private CacheMessage toCacheMessage(Message entity) {
-        return CacheMessage.builder()
-                .messageId(entity.getMessageId())
-                .content(entity.getContent())
-                .senderId(entity.getSenderId())
-                .createAt(entity.getCreateAt())
-                .updateAt(entity.getUpdateAt())
-                .status(entity.getStatus())
-                .replyToId(entity.getReplyToId())
-                .channelId(entity.getChannelId())
-                .build();
     }
 }

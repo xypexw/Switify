@@ -6,6 +6,8 @@ import com.github.peacockxt.service.post.CreatePostService;
 import com.github.peacockxt.service.post.DeletePostService;
 import com.github.peacockxt.service.post.ReadPostService;
 import com.github.peacockxt.service.post.UpdatePostService;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -25,63 +27,53 @@ public class PostController {
     private final UpdatePostService updatePostService;
     private final DeletePostService deletePostService;
 
-    // --- DTO Requests:
-    public record CreatePostRequest(String title, String description) {}
-    public record UpdatePostRequest(String title, String description) {}
+    public record CreatePostRequest(
+            @NotBlank(message = "Post title must not be blank")
+            String title,
+            String description
+    ) {}
 
-    // 1. READ POST LIST (GET)
-    // URL: GET /api/v1/teams/10/posts?cursorPostId=5
+    public record UpdatePostRequest(
+            @NotBlank(message = "Post title must not be blank")
+            String title,
+            String description
+    ) {}
+
     @GetMapping
     public ResponseEntity<List<PostResponse>> getPosts(
             @PathVariable Long teamId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestHeader("X-Membership-Id") Long membershipId,
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
             @RequestParam(required = false) Long cursorPostId
     ) {
-        long startTime = System.currentTimeMillis();
-        List<PostResponse> responses = readPostService.getPosts(userId, membershipId, teamId, cursorPostId);
-        log.debug("Read posts list completed in {} ms", (System.currentTimeMillis() - startTime));
+        List<PostResponse> responses = readPostService.getPosts(userId, teamId, cursorPostId);
         return ResponseEntity.ok(responses);
     }
 
-    // 2. READ POST DETAIL (GET)
-    // URL: GET /api/v1/teams/10/posts/99
     @GetMapping("/{postId}")
     public ResponseEntity<PostResponse> getPostDetail(
             @PathVariable Long teamId,
             @PathVariable Long postId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestHeader("X-Membership-Id") Long membershipId
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId
     ) {
-        long startTime = System.currentTimeMillis();
-        PostResponse response = readPostService.getPostDetail(userId, membershipId, teamId, postId);
-        log.debug("Read post detail completed in {} ms", (System.currentTimeMillis() - startTime));
+        PostResponse response = readPostService.getPostDetail(userId, teamId, postId);
         return ResponseEntity.ok(response);
     }
 
-    // 3. CREATE NEW POST (POST)
-    // URL: POST /api/v1/teams/10/posts
     @Idempotent
     @PostMapping
     public ResponseEntity<Void> createPost(
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
             @PathVariable Long teamId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestHeader("X-Membership-Id") Long membershipId,
-            @RequestBody CreatePostRequest request
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
+            @Valid @RequestBody CreatePostRequest request
     ) {
-        createPostService.createPost(
-                userId,
-                teamId,
-                membershipId,
-                request.title(),
-                request.description()
-        );
-        return ResponseEntity.status(HttpStatus.CREATED).build(); // 201 Created
+        createPostService.createPost(userId, teamId, request.title(), request.description());
+        return ResponseEntity.status(HttpStatus.CREATED).build();
     }
 
-    // 4. UPDATE POST (PUT)
-    // URL: PUT /api/v1/teams/10/posts/99
     @Idempotent
     @PutMapping("/{postId}")
     public ResponseEntity<Void> updatePost(
@@ -89,22 +81,13 @@ public class PostController {
             @PathVariable Long teamId,
             @PathVariable Long postId,
             @RequestHeader("X-User-Id") Long updaterId,
-            @RequestHeader("X-Membership-Id") Long membershipId,
-            @RequestBody UpdatePostRequest request
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId,
+            @Valid @RequestBody UpdatePostRequest request
     ) {
-        updatePostService.updatePost(
-                postId,
-                updaterId,
-                request.title(),
-                request.description(),
-                membershipId,
-                teamId
-        );
-        return ResponseEntity.ok().build(); // 200 OK
+        updatePostService.updatePost(postId, updaterId, request.title(), request.description(), teamId);
+        return ResponseEntity.ok().build();
     }
 
-    // 5. DELETE POST (DELETE)
-    // URL: DELETE /api/v1/teams/10/posts/99
     @Idempotent
     @DeleteMapping("/{postId}")
     public ResponseEntity<Void> deletePost(
@@ -112,14 +95,9 @@ public class PostController {
             @PathVariable Long teamId,
             @PathVariable Long postId,
             @RequestHeader("X-User-Id") Long updaterId,
-            @RequestHeader("X-Membership-Id") Long membershipId
+            @RequestHeader(value = "X-Membership-Id", required = false) Long membershipId
     ) {
-        deletePostService.deletePost(
-                postId,
-                updaterId,
-                membershipId,
-                teamId
-        );
-        return ResponseEntity.ok().build(); // 200 OK
+        deletePostService.deletePost(postId, updaterId, teamId);
+        return ResponseEntity.ok().build();
     }
 }

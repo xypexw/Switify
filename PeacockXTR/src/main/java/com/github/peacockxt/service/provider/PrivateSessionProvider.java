@@ -3,55 +3,95 @@ package com.github.peacockxt.service.provider;
 import com.github.peacockxt.infrastructure.cache.PrivateSessionRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CachePrivateSession;
 import com.github.peacockxt.models.PrivateSession;
-import com.github.peacockxt.models.customexception.DatabaseException;
 import com.github.peacockxt.repository.implementation.PrivateSessionRepository;
-import lombok.AllArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
-import java.util.Collections;
-import java.util.List;
+import java.util.*;
 
 @Service
-@Slf4j
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class PrivateSessionProvider {
 
     private final PrivateSessionRepository privateSessionRepository;
     private final PrivateSessionRedisDao privateSessionRedisDao;
 
-    public boolean hasPrivateSession(Long sessionId) {
-        return getPrivateSession(sessionId) != null;
+    public Optional<CachePrivateSession> findById(Long sessionId) {
+        if (sessionId == null) {
+            return Optional.empty();
+        }
+        List<CachePrivateSession> cached = privateSessionRedisDao.getSessionBatch(Collections.singletonList(sessionId));
+        if (cached != null && !cached.isEmpty() && cached.get(0) != null) {
+            return Optional.of(cached.get(0));
+        }
+
+        PrivateSession entity = privateSessionRepository.getPrivateSessionById(sessionId);
+        if (entity == null) {
+            return Optional.empty();
+        }
+
+        CachePrivateSession cacheSession = toCachePrivateSession(entity);
+        privateSessionRedisDao.saveSessionInfo(sessionId, cacheSession);
+        return Optional.of(cacheSession);
     }
 
-    public CachePrivateSession getPrivateSession(Long sessionId) {
-        if (sessionId == null) {
+    public Map<Long, CachePrivateSession> findByIds(Collection<Long> sessionIds) {
+        if (sessionIds == null || sessionIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        List<Long> uniqueIds = sessionIds.stream()
+                .filter(Objects::nonNull)
+                .distinct()
+                .toList();
+        if (uniqueIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+
+        List<CachePrivateSession> cached = privateSessionRedisDao.getSessionBatch(uniqueIds);
+        Map<Long, CachePrivateSession> pool = new HashMap<>(uniqueIds.size());
+        if (cached != null) {
+            for (CachePrivateSession s : cached) {
+                if (s != null && s.getId() != null) {
+                    pool.put(s.getId(), s);
+                }
+            }
+        }
+
+        List<Long> missingIds = new ArrayList<>();
+        for (Long id : uniqueIds) {
+            if (!pool.containsKey(id)) {
+                missingIds.add(id);
+            }
+        }
+
+        if (!missingIds.isEmpty()) {
+            List<PrivateSession> fromDb = privateSessionRepository.getPrivateSessionListByIds(missingIds);
+            List<CachePrivateSession> toCache = new ArrayList<>(fromDb.size());
+            for (PrivateSession entity : fromDb) {
+                CachePrivateSession cacheSession = toCachePrivateSession(entity);
+                pool.put(cacheSession.getId(), cacheSession);
+                toCache.add(cacheSession);
+            }
+            if (!toCache.isEmpty()) {
+                privateSessionRedisDao.saveSessionInfoBatch(toCache);
+            }
+        }
+
+        return pool;
+    }
+
+    public static CachePrivateSession toCachePrivateSession(PrivateSession entity) {
+        if (entity == null) {
             return null;
         }
-
-        List<CachePrivateSession> cachedSessions = privateSessionRedisDao.getSessionBatch(Collections.singletonList(sessionId));
-        if (cachedSessions != null && !cachedSessions.isEmpty() && cachedSessions.get(0) != null) {
-            return cachedSessions.get(0);
-        }
-
-        try {
-            PrivateSession privateSession = privateSessionRepository.getPrivateSessionById(sessionId);
-            if (privateSession == null) {
-                return null;
-            }
-            CachePrivateSession cacheSession = CachePrivateSession.builder()
-                    .id(privateSession.getId())
-                    .connectorId(privateSession.getConnectorId())
-                    .receiverId(privateSession.getReceiverId())
-                    .createAt(privateSession.getCreateAt())
-                    .status(privateSession.getStatus())
-                    .createBy(privateSession.getCreateBy())
-                    .build();
-            privateSessionRedisDao.saveSessionInfo(sessionId, cacheSession);
-            return cacheSession;
-        } catch (Exception e) {
-            log.error("Error querying PrivateSession from DB for id: {}", sessionId, e);
-            throw new DatabaseException("Failed to query PrivateSession from database for sessionId: " + sessionId, e);
-        }
+        return CachePrivateSession.builder()
+                .id(entity.getId())
+                .connectorId(entity.getConnectorId())
+                .receiverId(entity.getReceiverId())
+                .createAt(entity.getCreateAt())
+                .status(entity.getStatus())
+                .createBy(entity.getCreateBy())
+                .build();
     }
 }

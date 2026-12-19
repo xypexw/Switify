@@ -25,13 +25,14 @@ When working on a task in PeacockXTR, read in this order to minimize context usa
 | :--- | :--- |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | Stack, package topology, modular-monolith layer rules, shared infrastructure, global invariants |
 | [asyncapi.yaml](./asyncapi.yaml) | AsyncAPI 3.0.0 contract for all Server-Pub WebSocket `SocketEvent<T>` payloads and `/topic/*` destinations |
-| [ADR-001: BFF Trust Model & Gateway Headers](./adr/ADR-001-bff-trust-and-gateway-headers.md) | Why Spring Security permits requests and trusts APISIX/BFF-injected headers (`X-User-Id`, `X-Membership-Id`, etc.) |
+| [ADR-001: BFF Trust Model & Gateway Headers](./adr/ADR-001-bff-trust-and-gateway-headers.md) | Why Spring Security permits requests and trusts APISIX/BFF-injected `X-User-Id` while `AccessGuard` verifies authoritative team/resource access |
 | [ADR-002: 64-bit Snowflake ID & Lexicographical ZSET Pagination](./adr/ADR-002-snowflake-id-and-lex-zset-pagination.md) | Custom 64-bit Snowflake (`ReentrantLock`), 19-digit zero-padded ZSET members, `ZREVRANGEBYLEX`, MySQL cursor fallback |
 | [ADR-003: Cache Models Decoupling & Redis Resilience](./adr/ADR-003-cache-models-decoupling-and-redis-resilience.md) | 1:1 `Cache*` POJOs (no JPA entities in Redis), per-type `RedisTemplate`, `RedisOperationGuard` circuit breaker, `RedisBatch`, `RedisRetryManager` |
 | [ADR-004: Cold-Cache Poisoning & Tombstone vs. Soft-Delete](./adr/ADR-004-cold-cache-poisoning-and-tombstone-semantics.md) | Atomic Lua `ADD_IF_EXISTS_SCRIPT`, ZSET trimming + jittered TTL, chat Tombstones vs. catalog soft-deletes |
 | [ADR-005: Server-Pub WebSocket & RabbitMQ Backplane](./adr/ADR-005-server-pub-websocket-and-rabbitmq-backplane.md) | All-domain Server-Pub architecture over RabbitMQ Direct Exchange (`the.direct.exchange`) and per-node `AnonymousQueue` dynamic bindings |
 | [ADR-006: HTTP Idempotency & After-Commit Side Effects](./adr/ADR-006-http-idempotency-and-transactional-after-commit.md) | `@Idempotent` + `IdempotencyInterceptor`, `MDCLogFilter`, `TransactionSynchronization.afterCommit()` discipline |
 | [ADR-007: Zero-Trust MinIO Upload & APISIX Storage Proxy](./adr/ADR-007-zero-trust-minio-upload-and-apisix-storage-proxy.md) | Standard S3 `UploadPolicyResponse` (`{ uploadUrl, fields }`), Redis `UPLOAD_TICKET`, idempotent authenticated MinIO webhook commit, APISIX S3 V4 proxy |
+| [ADR-008: AccessGuard, Pure Data Providers & 3-State Membership](./adr/ADR-008-access-guard-pure-providers-and-membership-lifecycle.md) | Centralized `AccessGuard` choke point, pure read-only `*Provider`s, semantic `AppException` / `ErrorCode` contract, and `ACTIVE`/`PENDING`/`DELETED` membership lifecycle |
 
 ---
 
@@ -39,7 +40,7 @@ When working on a task in PeacockXTR, read in this order to minimize context usa
 
 | Module | Base API Prefix | Primary Persistence | Primary Cache DAO | Realtime Pub | Doc |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **User & Auth** | `/api/auth` | `user` | `UserSessionRedisDao` | None | [modules/user](./modules/user/README.md) |
+| **User & Auth** | `/api/auth`, `/api/v1/users` | `user` | `UserSessionRedisDao` | None | [modules/user](./modules/user/README.md) |
 | **Team** | `/api/v1/teams` | `team` | `TeamChannelRedisDao` | `TEAM` | [modules/team](./modules/team/README.md) |
 | **Membership & RBAC** | `/api/v1/teams/{teamId}/memberships`, `/api/v1/users/me/memberships` | `membership` | `MembershipRedisDao` | None | [modules/membership](./modules/membership/README.md) |
 | **Channel** | `/api/v1/teams/{teamId}/channels` | `channel` | `TeamChannelRedisDao` | `TEAM` | [modules/channel](./modules/channel/README.md) |

@@ -28,14 +28,14 @@ Mobile and web clients retry timed-out POST/PUT/DELETE requests (creating channe
 
 ### 2. After-Commit Side-Effect Discipline
 Every transactional write service follows the same execution order:
-1. Validate authorization & preconditions (Policy / Provider).
-2. Persist changes to MySQL (`*Repository.save(...)` or `delete(...)`).
+1. Validate input shape via `@Valid` Bean Validation at the controller boundary, then enforce authorization & lifecycle preconditions via `AccessGuard` and local service invariants.
+2. Persist changes to MySQL (`*Repository.save(...)`).
 3. Call `localEventDispatcher.dispatchToRabbitMQ(...)` (which internally registers an `afterCommit()` hook when a transaction is active).
 4. Register `TransactionSynchronizationManager.registerSynchronization(afterCommit -> ...)` to update or invalidate Redis via `*RedisDao`.
 
 ## Invariants
 
-- All `@Idempotent` endpoints must return void/status-only payloads (the interceptor replays the HTTP status code, not a cached response body).
+- Most `@Idempotent` endpoints return status-only payloads; endpoints returning a JSON body (such as `POST /memberships`, `POST /memberships/join`, `PUT /memberships/{id}/approve`) only replay the cached HTTP status code on duplicate idempotent replays (not the original body).
 - Never mutate Redis or publish RabbitMQ messages eagerly inside a `@Transactional` method before commit.
 - Cache updates on `Update*` services prefer **invalidation (`DEL`)** over overwriting, avoiding race conditions between concurrent updates (`UpdateTeamService` is the exception that writes `saveTeamInfo` after commit).
 

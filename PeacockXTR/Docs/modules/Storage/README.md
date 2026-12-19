@@ -41,9 +41,9 @@
 
 | Method | Path | Headers | Request / Query | Response |
 | :--- | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/private-storage/upload-policy` | `X-User-Id`, `X-Membership-Id` *(for channel/comment)* | `{ "type": "MESSAGE_FILE" \| "DM_FILE" \| "COMMENT_FILE", "fileName", "contentType", "channelId"?, "sessionId"?, "postId"?, "replyToId"?, "caption"? }` | `200 OK` -> `UploadPolicyResponse` (`{ "uploadUrl": "/peacock-bucket-private", "fields": { ...signed S3 PostPolicy fields } }`) |
-| `GET` | `/api/v1/private-storage/download-url` | `X-User-Id`, `X-Membership-Id` *(for channel/post)* | `?objectName=channels/10/uuid_reportX.pdf` | `200 OK` -> `{ "url": "/peacock-bucket-private/...?X-Amz-..." }` |
-| `POST` | `/api/v1/private-storage/batch-download-urls` | `X-User-Id`, `X-Membership-Id` | `BatchDownloadRequest(objectNames)` (max **100** unique keys) | `200 OK` -> `Map<objectName, presignedUrl>` |
+| `POST` | `/api/v1/private-storage/upload-policy` | `X-User-Id` *(optional `X-Membership-Id` ignored)* | `{ "type": "MESSAGE_FILE" \| "DM_FILE" \| "COMMENT_FILE", "fileName", "contentType", "channelId"?, "sessionId"?, "postId"?, "replyToId"?, "caption"? }` | `200 OK` -> `UploadPolicyResponse` (`{ "uploadUrl": "/peacock-bucket-private", "fields": { ...signed S3 PostPolicy fields } }`) |
+| `GET` | `/api/v1/private-storage/download-url` | `X-User-Id` *(optional `X-Membership-Id` ignored)* | `?objectName=channels/10/uuid_reportX.pdf` | `200 OK` -> `{ "url": "/peacock-bucket-private/...?X-Amz-..." }` |
+| `POST` | `/api/v1/private-storage/batch-download-urls` | `X-User-Id` *(optional `X-Membership-Id` ignored)* | `BatchDownloadRequest(objectNames)` (max **100** unique keys; `> 100` -> `413 PAYLOAD_TOO_LARGE`) | `200 OK` -> `Map<objectName, presignedUrl>` |
 
 ### 3.3 Internal Webhook (`/api/minio/webhook`)
 - **Gateway Access:** Blocked (`403`) at APISIX Route 0 (`deny-internal-route`); reachable only internally by `minio:9000` -> `http://peacock-app:8080/api/minio/webhook`.
@@ -65,7 +65,7 @@ sequenceDiagram
 
     C->>A: POST /api/v1/{public|private}-storage/upload-policy (+ Bearer JWT)
     A->>S: Inject X-User-Id (strip X-User-Role)
-    S->>S: Check RBAC/Policy + issue UUID ticketId & scoped objectKey
+    S->>S: Check AccessGuard + issue UUID ticketId & scoped objectKey
     S->>R: SET peacockxt:upload:ticket:{ticketId} (TTL 15m/35m)
     S-->>C: Return UploadPolicyResponse { uploadUrl, fields: { key, Content-Type, x-amz-meta-type, x-amz-meta-ticket, policy, x-amz-signature, ... } }
     C->>A: POST {uploadUrl} (multipart/form-data: all fields verbatim + file)
@@ -119,15 +119,15 @@ When MinIO fires the webhook for `MESSAGE_FILE`, `DM_FILE`, or `COMMENT_FILE`, `
 
 - **Private Upload Policy Validation (`PrivateStorageController` & `PrivateStorageUploader`):**
   - **MIME Security:** Strips parameters starting at index `>= 0` (so leading-semicolon smuggling like `";text/html"` becomes `""` and fails), enforces strict `^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$` syntax, and blocks `text/html`, `application/xhtml+xml`, `image/svg+xml`, JavaScript/ECMAScript types, `application/xml`, `text/xml`, and any subtype ending with `+xml`.
-  - **Upfront `replyToId` IDOR Checks:** `DM_FILE` verifies `replyToId` belongs to the same `sessionId`; `COMMENT_FILE` passes `replyToId` + `replyTarget` into `CommentPolicy.validateCreateComment(...)` before issuing the upload ticket.
+  - **Upfront `replyToId` IDOR Checks:** `MESSAGE_FILE` verifies `replyToId` belongs to the same `channelId` (`MessageProvider`, `404`); `DM_FILE` verifies `replyToId` belongs to the same `sessionId` (`DirectMessageProvider`, `404`) and is not `DELETED` (`409`); `COMMENT_FILE` verifies `replyToId` belongs to the same `postId` (`CommentProvider`, `404`) and is not `DELETED` (`409`).
   - **Filename Sanitization:** Replaces unsafe characters with `_` and collapses consecutive dots (`\.{2,}` -> `.`, e.g., `"draft..final.pdf"` -> `"draft.final.pdf"`) so benign filenames never trip the `".."` download guard.
 - **Public Download URL Normalization (`PublicStorageUploader.getDownloadUrl`):**
   - Rejects `null`, blank, `".."`, and `"\\"`, strips all leading slashes (`replaceFirst("^/+", "")`, e.g., `"///a.webp"` -> `"a.webp"`), and rejects slash-only (`"///"`) or consecutive internal slashes (`"a//b.webp"`).
 - **Private Downloads (`PrivateStorageController.validateCanDownloadObject`):**
-  Every `objectName` is parsed into `{scopeType}/{scopeId}/{file}` (rejecting `..`, `\`, leading `/`):
-  - `channels/{channelId}/...` -> checks `membership.userId == X-User-Id` + `MessagePolicy.validateCanReadMessage(channelId, membershipId)`
-  - `sessions/{sessionId}/...` -> checks `userId` is `connectorId` or `receiverId` of `PrivateSession`
-  - `posts/{postId}/...` -> checks `CommentPolicy.validateReadComment(userId, post.teamId, membership, post)`
+  Every `objectName` is parsed into `{scopeType}/{scopeId}/{file}` (rejecting `..`, `\`, leading `/` with `400 VALIDATION_ERROR`) and authorized centrally via `AccessGuard` (`403 FORBIDDEN` for non-members/`PENDING`/`DELETED`/non-participants, `404 NOT_FOUND` for missing/deleted scopes):
+  - `channels/{channelId}/...` -> `accessGuard.requireChannelAccess(userId, channelId, null, false)`
+  - `sessions/{sessionId}/...` -> `accessGuard.requireSessionParticipant(userId, sessionId)`
+  - `posts/{postId}/...` -> `accessGuard.requirePostAccess(userId, postId, null, false)`
 - **Webhook Idempotency & Resilience (`MinioWebhookService`):**
   - **Idempotent Retries:** Records `{UPLOAD_TICKET_KEY}:committed = "{bucket}/{objectKey}"` (TTL `24h`) before dispatching to domain services so at-least-once MinIO retries after `GETDEL` do **not** delete already-committed objects (rolled back if domain persistence fails).
   - **Malformed Key Handling:** Catches `IllegalArgumentException` from `URLDecoder.decode` on invalid percent-encoding (e.g., `"100%ZZ.pdf"`) and skips the bad record cleanly instead of failing the batch with HTTP `500`.
