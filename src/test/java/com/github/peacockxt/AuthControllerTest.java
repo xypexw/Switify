@@ -291,21 +291,21 @@ class AuthControllerTest extends AbstractIntegrationTest {
     }
 
     /**
-     * Verifies deleting an avatar for a non-existent user fails with 400 and cleans up the idempotency key.
+     * Verifies deleting an avatar for a non-existent user fails with 404 and cleans up the idempotency key.
      *
      * <p><b>Request / Input:</b> {@code DELETE /api/auth/delete-avatar} with {@code X-Idempotency-Key}
      * and {@code X-User-Id: 999999999999999}.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with JSON
-     * {@code {"error": "BUSINESS_RULE_VIOLATION", "message": "User does not exist"}} and idempotency key removed.</p>
+     * <p><b>Expected Output:</b> HTTP {@code 404 Not Found} with JSON
+     * {@code {"error": "NOT_FOUND", "message": "User does not exist"}} and idempotency key removed.</p>
      */
     @Test
-    void deleteAvatar_nonExistentUser_returns400AndDeletesIdempotencyKey() throws Exception {
+    void deleteAvatar_nonExistentUser_returns404AndDeletesIdempotencyKey() throws Exception {
         String ik = newIdempotencyKey();
         mockMvc.perform(delete("/api/auth/delete-avatar")
                         .header("X-Idempotency-Key", ik)
                         .header("X-User-Id", SeedData.NON_EXISTENT_USER_ID))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
                 .andExpect(jsonPath("$.message").value("User does not exist"));
 
         String redisIk = "IK::" + SeedData.NON_EXISTENT_USER_ID + "::/api/auth/delete-avatar::" + ik;

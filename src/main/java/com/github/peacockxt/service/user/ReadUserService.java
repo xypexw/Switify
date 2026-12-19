@@ -1,11 +1,13 @@
 package com.github.peacockxt.service.user;
 
 import com.github.peacockxt.dto.response.UserResponse;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.UserSessionRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheUser;
 import com.github.peacockxt.models.User;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.UserStatus;
 import com.github.peacockxt.repository.implementation.UserRepository;
+import com.github.peacockxt.security.guard.AccessGuard;
 import com.github.peacockxt.service.provider.UserProvider;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -25,32 +27,31 @@ import java.util.Set;
 public class ReadUserService {
 
     private static final int MAX_BULK_USERS = 100;
-    private static final String DELETED_STATUS = "DELETED";
 
     private final UserRepository userRepository;
     private final UserSessionRedisDao userSessionRedisDao;
-    private final UserProvider userProvider;
+    private final AccessGuard accessGuard;
 
     public UserResponse getUserById(Long requesterId, Long targetUserId) {
-        validateRequester(requesterId);
+        accessGuard.requireActiveCaller(requesterId);
         if (targetUserId == null) {
-            throw new BusinessLogicException("Target userId is required");
+            throw AppException.badRequest("Target userId is required");
         }
 
         List<UserResponse> users = loadAndMapUsers(requesterId, Collections.singletonList(targetUserId));
         if (users.isEmpty()) {
-            throw new BusinessLogicException("User does not exist");
+            throw AppException.notFound("User does not exist");
         }
         return users.get(0);
     }
 
     public List<UserResponse> getUsersByIds(Long requesterId, List<Long> userIds) {
-        validateRequester(requesterId);
+        accessGuard.requireActiveCaller(requesterId);
         if (userIds == null || userIds.isEmpty()) {
             return Collections.emptyList();
         }
         if (userIds.size() > MAX_BULK_USERS) {
-            throw new BusinessLogicException("Maximum " + MAX_BULK_USERS + " userIds per request");
+            throw AppException.badRequest("Maximum " + MAX_BULK_USERS + " userIds per request");
         }
 
         List<Long> uniqueIds = new ArrayList<>(userIds.size());
@@ -119,16 +120,6 @@ public class ReadUserService {
         return responses;
     }
 
-    private void validateRequester(Long requesterId) {
-        if (requesterId == null) {
-            throw new BusinessLogicException("User authentication is required");
-        }
-        CacheUser requester = userProvider.getUser(requesterId);
-        if (requester == null || isDeleted(requester.getStatus())) {
-            throw new BusinessLogicException("User authentication is required");
-        }
-    }
-
     private UserResponse toResponse(CacheUser user, Long requesterId, boolean online) {
         boolean isSelf = requesterId.equals(user.getUserId());
         return UserResponse.builder()
@@ -162,6 +153,6 @@ public class ReadUserService {
     }
 
     private boolean isDeleted(String status) {
-        return status != null && DELETED_STATUS.equalsIgnoreCase(status.trim());
+        return UserStatus.DELETED.matchesIgnoreCase(status);
     }
 }

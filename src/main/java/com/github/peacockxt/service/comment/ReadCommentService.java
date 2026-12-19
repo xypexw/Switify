@@ -3,14 +3,12 @@ package com.github.peacockxt.service.comment;
 import com.github.peacockxt.dto.response.CommentResponse;
 import com.github.peacockxt.infrastructure.cache.CommentRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheComment;
-import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
-import com.github.peacockxt.infrastructure.cache.models.CachePost;
 import com.github.peacockxt.models.Comment;
-import com.github.peacockxt.policy.CommentPolicy;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.CommentRepository;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.PostProvider;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import com.github.peacockxt.service.provider.CommentProvider;
+import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -18,22 +16,18 @@ import org.springframework.stereotype.Service;
 import java.util.*;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class ReadCommentService {
+
+    private static final int CACHE_INDEX_LIMIT = 500;
+    private static final int DEFAULT_LIMIT = 50;
+
     private final CommentRepository commentRepository;
     private final CommentRedisDao commentRedisDao;
-    private final PostProvider postProvider;
-    private final MembershipProvider membershipProvider;
-    private final CommentPolicy commentPolicy;
-    private final int cacheIndexLimit = 500;
-    private final int defaultLimit = 50;
-    private final String deleteStatus = "DELETED";
+    private final AccessGuard accessGuard;
 
-    public List<CommentResponse> readComment(Long postId, Long teamId, Long userId, Long membershipId, Long cursorId) {
-        CachePost post = postProvider.getPost(postId);
-        CacheMembership membership = membershipProvider.getMembership(membershipId);
-
-        commentPolicy.validateReadComment(userId, teamId, membership, post);
+    public List<CommentResponse> readComment(Long postId, Long teamId, Long userId, Long cursorId) {
+        accessGuard.requirePostAccess(userId, postId, teamId, false);
 
         List<Long> commentIds = getCommentIds(postId, cursorId);
         if (commentIds.isEmpty()) {
@@ -49,21 +43,21 @@ public class ReadCommentService {
     }
 
     private List<Long> getCommentIds(Long postId, Long cursorId) {
-        Set<Long> cacheCommentIds = commentRedisDao.getCommentIdsBeforeCursor(postId, cursorId, defaultLimit);
+        Set<Long> cacheCommentIds = commentRedisDao.getCommentIdsBeforeCursor(postId, cursorId, DEFAULT_LIMIT);
         if (cacheCommentIds != null && !cacheCommentIds.isEmpty()) {
             return new ArrayList<>(cacheCommentIds);
         }
 
         if (cursorId == null) {
-            Pageable pageable = PageRequest.of(0, cacheIndexLimit);
+            Pageable pageable = PageRequest.of(0, CACHE_INDEX_LIMIT);
             List<Long> commentIds = commentRepository.getCommentByCommentIdsByCursorId(Long.MAX_VALUE, postId, pageable);
             if (commentIds == null || commentIds.isEmpty()) {
                 return Collections.emptyList();
             }
             commentRedisDao.saveCommentIndexesBatch(postId, commentIds);
-            return commentIds.subList(0, Math.min(defaultLimit, commentIds.size()));
+            return commentIds.subList(0, Math.min(DEFAULT_LIMIT, commentIds.size()));
         } else {
-            Pageable pageable = PageRequest.of(0, defaultLimit);
+            Pageable pageable = PageRequest.of(0, DEFAULT_LIMIT);
             List<Long> commentIds = commentRepository.getCommentByCommentIdsByCursorId(cursorId, postId, pageable);
             return (commentIds == null) ? Collections.emptyList() : commentIds;
         }
@@ -95,7 +89,7 @@ public class ReadCommentService {
             List<Comment> missingComments = commentRepository.getCommentByCommentIdIn(missingIds);
             List<CacheComment> toCache = new ArrayList<>(missingComments.size());
             for (Comment entity : missingComments) {
-                CacheComment cacheComment = toCacheComment(entity);
+                CacheComment cacheComment = CommentProvider.toCacheComment(entity);
                 commentMap.put(cacheComment.getCommentId(), cacheComment);
                 toCache.add(cacheComment);
             }
@@ -141,12 +135,11 @@ public class ReadCommentService {
                                                              Map<Long, CacheComment> replyMap) {
         List<CommentResponse> commentResponseList = new ArrayList<>();
         for (CacheComment comment : comments) {
-            if (comment == null || deleteStatus.equals(comment.getStatus())) continue;
+            if (comment == null || EntityStatus.DELETED.matches(comment.getStatus())) continue;
             CommentResponse response = new CommentResponse();
             response.setCommentId(comment.getCommentId().toString());
             response.setContent(comment.getContent());
             response.setStatus(comment.getStatus());
-
             response.setCreatedAt(comment.getCreateAt());
 
             if (comment.getCreateBy() != null) {
@@ -155,7 +148,6 @@ public class ReadCommentService {
 
             if (comment.getReplyToId() != null && replyMap.containsKey(comment.getReplyToId())) {
                 CacheComment replyComment = replyMap.get(comment.getReplyToId());
-                // Defense-in-depth read guard: only populate reply metadata when the parent comment belongs to this postId
                 if (postId.equals(replyComment.getPostId())) {
                     response.setReplyToId(replyComment.getCommentId().toString());
                     response.setReplyContent(replyComment.getContent());
@@ -167,19 +159,5 @@ public class ReadCommentService {
             commentResponseList.add(response);
         }
         return commentResponseList;
-    }
-
-    private CacheComment toCacheComment(Comment entity) {
-        return CacheComment.builder()
-                .commentId(entity.getCommentId())
-                .content(entity.getContent())
-                .status(entity.getStatus())
-                .createBy(entity.getCreateBy())
-                .updateBy(entity.getUpdateBy())
-                .createAt(entity.getCreateAt())
-                .updateAt(entity.getUpdateAt())
-                .replyToId(entity.getReplyToId())
-                .postId(entity.getPostId())
-                .build();
     }
 }

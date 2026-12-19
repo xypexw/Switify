@@ -10,7 +10,8 @@
 | :--- | :--- | :--- |
 | Controller | `controller/PrivateSessionController.java` | `/api/v1/users/me/private-sessions*` and `/api/v1/private-sessions` |
 | Services | `service/privatesession/CreatePrivateSession.java`, `ReadPrivateSession.java` | Session creation & inbox/pair lookup |
-| Provider | `service/provider/PrivateSessionProvider.java` | Cached `getPrivateSession(sessionId)` and `hasPrivateSession(sessionId)` |
+| Access Guard | `security/guard/AccessGuard.java` | `requireActiveCaller`, `requireActiveTargetUser`, `requireSessionParticipant` |
+| Pure Provider | `service/provider/PrivateSessionProvider.java` | Read-only cached `findById(sessionId)` and `toCachePrivateSession` mapper |
 | Cache DAO | `infrastructure/cache/PrivateSessionRedisDao.java` | `USER_INBOX_INDEX` ZSET + `PRIVATE_SESSION_INFO` |
 | Cache Model | `infrastructure/cache/models/CachePrivateSession.java` | 1:1 flat mirror of `private_session` table |
 | Repository | `repository/implementation/PrivateSessionRepository.java` | `getPrivateSessionIdsByUserId`, `findByConnectorIdAndReceiverId`, `getPrivateSessionListByIds`, `getPrivateSessionById` |
@@ -52,23 +53,24 @@ To guarantee at most one 1-on-1 session between any two users `{A, B}` regardles
 ## 5. Internal Execution Flows
 
 ### 5.1 Create Private Session (`CreatePrivateSession.createPrivateSession`)
-1. Validates both `receiverId` and `connectorId` exist via `UserProvider.hasUser(...)`.
-2. Normalizes `smallerId = min(receiverId, connectorId)`, `largerId = max(receiverId, connectorId)`.
-3. Persists `PrivateSession` with Snowflake ID and `status = "DEFAULT"` inside `@Transactional`.
-4. On `afterCommit()`:
-   - Calls `privateSessionRedisDao.addSessionToReceiverIdAndConnectorId(receiverId, connectorId, sessionId)` — executes `ADD_IF_EXISTS_SCRIPT` on **both** users' `USER_INBOX_INDEX` ZSETs (skipping duplicate write if `receiverId.equals(connectorId)`).
+1. Validates `accessGuard.requireActiveCaller(connectorId)` (`401`/`403`) and `accessGuard.requireActiveTargetUser(receiverId)` (`400`/`404`/`403`).
+2. Rejects self-DM (`connectorId.equals(receiverId)` -> `400 VALIDATION_ERROR`).
+3. Normalizes `smallerId = min(receiverId, connectorId)`, `largerId = max(receiverId, connectorId)`, and rejects duplicates via `findByConnectorIdAndReceiverId(smallerId, largerId)` (`409 CONFLICT`).
+4. Persists `PrivateSession` with Snowflake ID, `status = "DEFAULT"`, and `createBy = connectorId` inside `@Transactional`.
+5. On `afterCommit()`:
+   - Calls `privateSessionRedisDao.addSessionToReceiverIdAndConnectorId(receiverId, connectorId, sessionId)` — executes `ADD_IF_EXISTS_SCRIPT` on **both** users' `USER_INBOX_INDEX` ZSETs.
    - Writes `PRIVATE_SESSION_INFO` via `saveSessionInfo`.
 
 ### 5.2 Read All User Sessions (`ReadPrivateSession.getPrivateSessionByUser`)
-1. Validates `userProvider.hasUser(userId)`.
+1. Validates `accessGuard.requireActiveCaller(userId)` (`401`/`403`).
 2. Reads `USER_INBOX_INDEX` via `ZREVRANGE 0 -1` (`getAllSessionInbox`).
 3. On miss/empty, queries `privateSessionRepository.getPrivateSessionIdsByUserId(userId)` (`connectorId = :userId OR receiverId = :userId ORDER BY id DESC`) and warms `USER_INBOX_INDEX` via `saveAllSessionIdsToInbox`.
 4. Hydrates details via Map-based batch loader (`getSessionBatch` -> MySQL `getPrivateSessionListByIds` for misses -> `saveSessionInfoBatch`).
 5. Computes `partnerId` dynamically for each session (`connectorId == userId ? receiverId : connectorId`).
 
 ### 5.3 Read Single Session With Target (`ReadPrivateSession.getSinglePrivateSessionByUser`)
-1. Validates both `userId` and `targetId` exist via `UserProvider`.
-2. Normalizes `(min, max)` and performs an **O(1) unique-index lookup** `findByConnectorIdAndReceiverId(smallerId, largerId)`.
+1. Validates `accessGuard.requireActiveCaller(userId)` and `accessGuard.requireActiveTargetUser(targetId)`.
+2. Normalizes `(min, max)` and performs an **O(1) unique-index lookup** `findByConnectorIdAndReceiverId(smallerId, largerId)` (`404 NOT_FOUND` if absent).
 3. Caches `PRIVATE_SESSION_INFO` and returns `PrivateSessionResponse(privateSessionId, partnerId = targetId)`.
 
 ---
@@ -82,4 +84,3 @@ To guarantee at most one 1-on-1 session between any two users `{A, B}` regardles
 ## 7. Known Caveats & Invariants
 
 - **Inbox Pagination Cap:** `getAllSessionInbox` returns the entire cached ZSET (`0..-1`), capped at `MAX_INDEX_SIZE = 1000`. Cursor pagination is not yet implemented for user inboxes.
-- `CreatePrivateSession` assigns `createBy = receiverId` (first parameter of `createPrivateSession(targetUserId, connectorId)`).

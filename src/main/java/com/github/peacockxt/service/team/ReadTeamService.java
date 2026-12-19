@@ -1,14 +1,16 @@
 package com.github.peacockxt.service.team;
 
 import com.github.peacockxt.dto.response.TeamResponse;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.TeamChannelRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheTeam;
 import com.github.peacockxt.models.Team;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.TeamRepository;
+import com.github.peacockxt.security.guard.AccessGuard;
 import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.UserProvider;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.service.provider.TeamProvider;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
@@ -16,32 +18,47 @@ import java.util.*;
 
 @Service
 @Slf4j
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class ReadTeamService {
+
     private static final int MAX_BULK_TEAMS = 100;
-    private static final String DELETED_STATUS = "DELETED";
 
     private final TeamRepository teamRepository;
     private final TeamChannelRedisDao teamChannelRedisDao;
-    private final UserProvider userProvider;
+    private final AccessGuard accessGuard;
     private final MembershipProvider membershipProvider;
 
+    /**
+     * Reads a single team. Strictly enforces ACTIVE membership via {@link AccessGuard}:
+     * PENDING, DELETED, or non-members are immediately rejected with 403 Forbidden.
+     */
+    public TeamResponse getTeamById(Long userId, Long teamId) {
+        AccessGuard.TeamAccess access = accessGuard.requireTeamAccess(userId, teamId);
+        return toResponse(access.team());
+    }
+
+    /**
+     * Bulk read API: filters out non-member, PENDING, DELETED-membership, and soft-deleted teams.
+     */
     public List<TeamResponse> getTeamForBulkAPI(Long userId, List<Long> teamIds) {
-        // Require authenticated caller before reading any team metadata
-        if (userId == null || !userProvider.hasUser(userId)) {
-            throw new BusinessLogicException("User authentication is required");
-        }
+        accessGuard.requireActiveCaller(userId);
         if (teamIds == null || teamIds.isEmpty()) {
             return Collections.emptyList();
         }
         if (teamIds.size() > MAX_BULK_TEAMS) {
-            throw new BusinessLogicException("Maximum " + MAX_BULK_TEAMS + " teamIds per request");
+            throw AppException.badRequest("Maximum " + MAX_BULK_TEAMS + " teamIds per request");
         }
 
-        // Scope filter: retain only non-null, deduplicated teamIds that the caller actually belongs to
+        // Scope filter: retain ONLY deduplicated teamIds where the caller holds an ACTIVE membership
+        // (PENDING and DELETED memberships are excluded)
+        Set<Long> activeTeamIds = membershipProvider.getActiveTeamIdsOfUser(userId);
+        if (activeTeamIds.isEmpty()) {
+            return Collections.emptyList();
+        }
+
         List<Long> uniqueIds = new ArrayList<>();
         for (Long id : new LinkedHashSet<>(teamIds)) {
-            if (id != null && membershipProvider.getMembershipByUserAndTeam(userId, id) != null) {
+            if (id != null && activeTeamIds.contains(id)) {
                 uniqueIds.add(id);
             }
         }
@@ -70,11 +87,10 @@ public class ReadTeamService {
             List<Team> teamsFromDatabase = teamRepository.getTeamsByTeamIds(missingIds);
             List<CacheTeam> toCache = new ArrayList<>(teamsFromDatabase.size());
             for (Team entity : teamsFromDatabase) {
-                // Avoid cache pollution: never write soft-deleted teams into Redis
-                if (DELETED_STATUS.equals(entity.getStatus())) {
+                if (EntityStatus.DELETED.matches(entity.getStatus())) {
                     continue;
                 }
-                CacheTeam cacheTeam = toCacheTeam(entity);
+                CacheTeam cacheTeam = TeamProvider.toCacheTeam(entity);
                 teamMap.put(cacheTeam.getTeamId(), cacheTeam);
                 toCache.add(cacheTeam);
             }
@@ -97,7 +113,7 @@ public class ReadTeamService {
     List<TeamResponse> responses(List<CacheTeam> teams) {
         List<TeamResponse> responses = new ArrayList<>();
         for (CacheTeam team : teams) {
-            if (team != null && !"DELETED".equals(team.getStatus())) {
+            if (team != null && !EntityStatus.DELETED.matches(team.getStatus())) {
                 responses.add(toResponse(team));
             }
         }
@@ -111,20 +127,6 @@ public class ReadTeamService {
                 .description(team.getDescription())
                 .status(team.getStatus())
                 .type(team.getType())
-                .build();
-    }
-
-    private CacheTeam toCacheTeam(Team entity) {
-        return CacheTeam.builder()
-                .teamId(entity.getTeamId())
-                .name(entity.getName())
-                .description(entity.getDescription())
-                .status(entity.getStatus())
-                .type(entity.getType())
-                .createAt(entity.getCreateAt())
-                .updateAt(entity.getUpdateAt())
-                .createBy(entity.getCreateBy())
-                .updateBy(entity.getUpdateBy())
                 .build();
     }
 }

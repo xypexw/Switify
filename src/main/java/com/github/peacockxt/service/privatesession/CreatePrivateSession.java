@@ -1,13 +1,15 @@
 package com.github.peacockxt.service.privatesession;
 
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.PrivateSessionRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CachePrivateSession;
 import com.github.peacockxt.models.PrivateSession;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.PrivateSessionRepository;
+import com.github.peacockxt.security.guard.AccessGuard;
 import com.github.peacockxt.service.SnowflakeIdGenerator;
-import com.github.peacockxt.service.provider.UserProvider;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.service.provider.PrivateSessionProvider;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -16,40 +18,34 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.time.LocalDateTime;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class CreatePrivateSession {
 
     private final PrivateSessionRepository privateSessionRepository;
     private final PrivateSessionRedisDao privateSessionRedisDao;
     private final SnowflakeIdGenerator snowflakeIdGenerator;
-    private final String DEFAULT_STATUS = "DEFAULT";
-    private final UserProvider userProvider;
+    private final AccessGuard accessGuard;
 
     @Transactional
     public void createPrivateSession(Long receiverId, Long connectorId) {
+        accessGuard.requireActiveCaller(connectorId);
+        accessGuard.requireActiveTargetUser(receiverId);
 
-        if (!userProvider.hasUser(receiverId)) {
-            throw new BusinessLogicException("Receiver does not exist");
-        }
-        if (!userProvider.hasUser(connectorId)) {
-            throw new BusinessLogicException("connector does not exist");
+        if (connectorId.equals(receiverId)) {
+            throw AppException.badRequest("Cannot create a private session with yourself");
         }
 
         Long smallerId = Math.min(receiverId, connectorId);
         Long largerId = Math.max(receiverId, connectorId);
 
-        PrivateSession privateSession = privateSessionBuilder(smallerId, largerId, receiverId);
+        if (privateSessionRepository.findByConnectorIdAndReceiverId(smallerId, largerId).isPresent()) {
+            throw AppException.conflict("Private session already exists");
+        }
+
+        PrivateSession privateSession = privateSessionBuilder(smallerId, largerId, connectorId);
         privateSessionRepository.save(privateSession);
 
-        CachePrivateSession cacheSession = CachePrivateSession.builder()
-                .id(privateSession.getId())
-                .connectorId(privateSession.getConnectorId())
-                .receiverId(privateSession.getReceiverId())
-                .createAt(privateSession.getCreateAt())
-                .status(privateSession.getStatus())
-                .createBy(privateSession.getCreateBy())
-                .build();
-
+        CachePrivateSession cacheSession = PrivateSessionProvider.toCachePrivateSession(privateSession);
         TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
             @Override
             public void afterCommit() {
@@ -68,7 +64,7 @@ public class CreatePrivateSession {
                 .id(snowflakeIdGenerator.nextId())
                 .connectorId(connectorId)
                 .receiverId(receiverId)
-                .status(DEFAULT_STATUS)
+                .status(EntityStatus.DEFAULT.getValue())
                 .createBy(createBy)
                 .createAt(LocalDateTime.now())
                 .build();

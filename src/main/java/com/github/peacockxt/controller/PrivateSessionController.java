@@ -5,6 +5,7 @@ import com.github.peacockxt.dto.request.createrequest.CreatePrivateSessionReques
 import com.github.peacockxt.dto.response.PrivateSessionResponse;
 import com.github.peacockxt.service.privatesession.CreatePrivateSession;
 import com.github.peacockxt.service.privatesession.ReadPrivateSession;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -61,7 +62,7 @@ public class PrivateSessionController {
     public ResponseEntity<Void> createPrivateSession(
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
             @RequestHeader("X-User-Id") Long connectorId, // The user initiating the session
-            @RequestBody CreatePrivateSessionRequest request
+            @Valid @RequestBody CreatePrivateSessionRequest request
     ) {
         long startTime = System.currentTimeMillis();
 

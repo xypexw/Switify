@@ -79,7 +79,7 @@ class TeamControllerTest extends AbstractIntegrationTest {
      * and {@code message = "Maximum 100 teamIds per request"}.</p>
      */
     @Test
-    void getTeams_moreThan100Ids_returns400BusinessRuleViolation() throws Exception {
+    void getTeams_moreThan100Ids_returns400ValidationError() throws Exception {
         String ids = LongStream.rangeClosed(1, 101)
                 .mapToObj(String::valueOf)
                 .collect(Collectors.joining(","));
@@ -88,7 +88,7 @@ class TeamControllerTest extends AbstractIntegrationTest {
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .param("teamIds", ids))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.message").value("Maximum 100 teamIds per request"));
     }
 
@@ -118,11 +118,11 @@ class TeamControllerTest extends AbstractIntegrationTest {
      */
     @Test
     void getTeams_noAuthOrNonMember_blocksUnauthorizedAccessAndFiltersForeignTeam() throws Exception {
-        // 1) Zero auth headers -> 400
+        // 1) Zero auth headers -> 401 UNAUTHORIZED
         mockMvc.perform(get("/api/v1/teams")
                         .param("teamIds", String.valueOf(SeedData.TEAM_PHOENIX_DESIGN)))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("UNAUTHORIZED"))
                 .andExpect(jsonPath("$.message").value("User authentication is required"));
 
         // 2) Authenticated user (Sarah, Team 1 only) querying Team 3 -> empty list (no metadata leak)
@@ -131,6 +131,58 @@ class TeamControllerTest extends AbstractIntegrationTest {
                         .param("teamIds", String.valueOf(SeedData.TEAM_PHOENIX_DESIGN)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$", hasSize(0)));
+    }
+
+    /**
+     * Verifies single-team {@code GET /api/v1/teams/{teamId}} and bulk {@code GET /api/v1/teams}
+     * strictly enforce ACTIVE membership: PENDING memberships are rejected with HTTP 403 on single-read
+     * and silently filtered out on bulk-read.
+     */
+    @Test
+    void getTeamByIdAndBulk_enforcesActiveMembershipAndFiltersPendingTeams() throws Exception {
+        // Active member reads Team 1 -> 200 OK
+        mockMvc.perform(get("/api/v1/teams/{teamId}", SeedData.TEAM_PHOENIX_DEV)
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.teamId").value(SeedData.TEAM_PHOENIX_DEV))
+                .andExpect(jsonPath("$.name").value("Phoenix Dev"))
+                .andExpect(jsonPath("$.type").value("PUBLIC"));
+
+        // Non-member reads Team 2 -> 403 FORBIDDEN
+        mockMvc.perform(get("/api/v1/teams/{teamId}", SeedData.TEAM_PHOENIX_SALES)
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
+
+        // Deleted team -> 404 NOT_FOUND
+        mockMvc.perform(get("/api/v1/teams/{teamId}", SeedData.TEAM_DELETED_MASTER)
+                        .header("X-User-Id", SeedData.USER_MARCUS_ADMIN))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"));
+
+        // Sarah requests to join PRIVATE Team 3 -> PENDING
+        mockMvc.perform(post("/api/v1/teams/{teamId}/memberships/join", SeedData.TEAM_PHOENIX_DESIGN)
+                        .header("X-Idempotency-Key", newIdempotencyKey())
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("PENDING"));
+
+        // Single-read on PENDING team -> 403 FORBIDDEN
+        mockMvc.perform(get("/api/v1/teams/{teamId}", SeedData.TEAM_PHOENIX_DESIGN)
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("Your membership is pending approval"));
+
+        // Bulk-read filters out PENDING Team 3 and returns only ACTIVE Team 1
+        mockMvc.perform(get("/api/v1/teams")
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
+                        .param("teamIds",
+                                String.valueOf(SeedData.TEAM_PHOENIX_DEV),
+                                String.valueOf(SeedData.TEAM_PHOENIX_DESIGN)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$", hasSize(1)))
+                .andExpect(jsonPath("$[0].teamId").value(SeedData.TEAM_PHOENIX_DEV));
     }
 
     /**
@@ -150,7 +202,7 @@ class TeamControllerTest extends AbstractIntegrationTest {
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "name", "QA Guild",
                                 "description", "QA team",
-                                "type", "ENGINEERING"
+                                "type", "PUBLIC"
                         ))))
                 .andExpect(status().isCreated());
 
@@ -158,27 +210,22 @@ class TeamControllerTest extends AbstractIntegrationTest {
                 "SELECT team_id FROM `team` WHERE name = 'QA Guild'", Long.class);
         assertThat(newTeamId).isNotNull();
 
-        String statusDb = jdbcTemplate.queryForObject(
-                "SELECT status FROM `team` WHERE team_id = ?", String.class, newTeamId);
-        assertThat(statusDb).isEqualTo("DEFAULT");
+        Map<String, Object> teamRow = jdbcTemplate.queryForMap(
+                "SELECT status, type FROM `team` WHERE team_id = ?", newTeamId);
+        assertThat(teamRow.get("status")).isEqualTo("DEFAULT");
+        assertThat(teamRow.get("type")).isEqualTo("PUBLIC");
 
-        String ownerRole = jdbcTemplate.queryForObject(
-                "SELECT role FROM `membership` WHERE team_id = ? AND user_id = ?",
-                String.class, newTeamId, SeedData.USER_SARAH_LEADER_T1);
-        assertThat(ownerRole).isEqualTo("OWNER");
+        Map<String, Object> ownerRow = jdbcTemplate.queryForMap(
+                "SELECT role, status FROM `membership` WHERE team_id = ? AND user_id = ?",
+                newTeamId, SeedData.USER_SARAH_LEADER_T1);
+        assertThat(ownerRow.get("role")).isEqualTo("OWNER");
+        assertThat(ownerRow.get("status")).isEqualTo("ACTIVE");
 
         assertThat(stringRedisTemplate.hasKey(RedisKey.TEAM_INFO.build(newTeamId))).isTrue();
     }
 
-    /**
-     * Verifies creating a team with a non-existent user fails with HTTP 400.
-     *
-     * <p><b>Request / Input:</b> {@code POST /api/v1/teams} with {@code X-User-Id: 999999999999999}.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
-     * and {@code message = "User not exist"}.</p>
-     */
     @Test
-    void createTeam_nonExistentUser_returns400() throws Exception {
+    void createTeam_nonExistentUser_returns401() throws Exception {
         mockMvc.perform(post("/api/v1/teams")
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.NON_EXISTENT_USER_ID)
@@ -186,55 +233,49 @@ class TeamControllerTest extends AbstractIntegrationTest {
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "name", "Ghost Team",
                                 "description", "Should fail",
-                                "type", "DEV"
+                                "type", "PUBLIC"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                .andExpect(jsonPath("$.message").value("User not exist"));
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("UNAUTHORIZED"))
+                .andExpect(jsonPath("$.message").value("User does not exist"));
     }
 
-    /**
-     * Verifies null or blank {@code name} returns HTTP 400 instead of HTTP 500 DB constraint error.
-     *
-     * <p><b>Request / Input:</b>
-     * 1) {@code POST /api/v1/teams} with {@code {"name":null,"description":"desc","type":"DEV"}};
-     * 2) {@code POST /api/v1/teams} with {@code {"name":"   ","description":"desc","type":"DEV"}}.</p>
-     * <p><b>Expected Output:</b> Both return HTTP {@code 400 Bad Request} with
-     * {@code error = "BUSINESS_RULE_VIOLATION"} and {@code message = "Team name must not be blank"}.</p>
-     */
     @Test
-    void createTeam_nullOrBlankName_returns400() throws Exception {
+    void createTeam_nullOrBlankNameOrInvalidType_returns400() throws Exception {
         mockMvc.perform(post("/api/v1/teams")
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"name\":null,\"description\":\"desc\",\"type\":\"DEV\"}"))
+                        .content("{\"name\":null,\"description\":\"desc\",\"type\":\"PUBLIC\"}"))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.message").value("Team name must not be blank"));
 
         mockMvc.perform(post("/api/v1/teams")
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"name\":\"   \",\"description\":\"desc\",\"type\":\"DEV\"}"))
+                        .content("{\"name\":\"   \",\"description\":\"desc\",\"type\":\"PUBLIC\"}"))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
+
+        mockMvc.perform(post("/api/v1/teams")
+                        .header("X-Idempotency-Key", newIdempotencyKey())
+                        .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"Bad Type Team\",\"description\":\"desc\",\"type\":\"ENGINEERING\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
+                .andExpect(jsonPath("$.message").value("Team type must be PUBLIC or PRIVATE"));
     }
 
-    /**
-     * Verifies idempotency replay prevents duplicate team creation when the same {@code X-Idempotency-Key} is reused.
-     *
-     * <p><b>Request / Input:</b> Two identical {@code POST /api/v1/teams} calls sharing the same {@code X-Idempotency-Key}.</p>
-     * <p><b>Expected Output:</b> Both return HTTP {@code 201 Created}; only 1 {@code "Idem Team"} row exists in MySQL.</p>
-     */
     @Test
     void createTeam_duplicateIdempotencyKey_replays201WithoutDuplicateDbRow() throws Exception {
         String ik = newIdempotencyKey();
         String payload = objectMapper.writeValueAsString(Map.of(
                 "name", "Idem Team",
                 "description", "Once only",
-                "type", "DEV"
+                "type", "PRIVATE"
         ));
 
         mockMvc.perform(post("/api/v1/teams")
@@ -275,7 +316,7 @@ class TeamControllerTest extends AbstractIntegrationTest {
                                 .contentType(MediaType.APPLICATION_JSON)
                                 .content(objectMapper.writeValueAsString(Map.of(
                                         "description", "New Dev Desc",
-                                        "type", "PLATFORM"
+                                        "type", "PRIVATE"
                                 ))))
                         .andExpect(status().isOk())
         );
@@ -283,22 +324,14 @@ class TeamControllerTest extends AbstractIntegrationTest {
         Map<String, Object> row = jdbcTemplate.queryForMap(
                 "SELECT description, type, status FROM `team` WHERE team_id = ?", SeedData.TEAM_PHOENIX_DEV);
         assertThat(row.get("description")).isEqualTo("New Dev Desc");
-        assertThat(row.get("type")).isEqualTo("PLATFORM");
+        assertThat(row.get("type")).isEqualTo("PRIVATE");
         assertThat(row.get("status")).isEqualTo("UPDATED");
         assertThat(event).isNotNull();
         assertThat(event.getEventType()).isEqualTo("UPDATE_TEAM");
     }
 
-    /**
-     * Verifies a non-member cannot overwrite another team's metadata.
-     *
-     * <p><b>Request / Input:</b> {@code PUT /api/v1/teams/7650000000002} by Sarah (Team 1 only)
-     * with {@code {"description":"Hijacked by non-member","type":"HACKED"}}.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
-     * and {@code message = "User does not belong to this team"}; Team 2's description remains unchanged.</p>
-     */
     @Test
-    void updateTeam_nonMemberIdor_returns400AndLeavesForeignTeamUnchanged() throws Exception {
+    void updateTeam_nonMemberIdor_returns403AndLeavesForeignTeamUnchanged() throws Exception {
         String originalDesc = jdbcTemplate.queryForObject(
                 "SELECT description FROM `team` WHERE team_id = ?", String.class, SeedData.TEAM_PHOENIX_SALES);
 
@@ -308,55 +341,38 @@ class TeamControllerTest extends AbstractIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "description", "Hijacked by non-member",
-                                "type", "HACKED"
+                                "type", "PRIVATE"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                .andExpect(jsonPath("$.message").value("User does not belong to this team"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("You are not a member of this team"));
 
         String desc = jdbcTemplate.queryForObject(
                 "SELECT description FROM `team` WHERE team_id = ?", String.class, SeedData.TEAM_PHOENIX_SALES);
         assertThat(desc).isEqualTo(originalDesc);
     }
 
-    /**
-     * Verifies {@code PUT /api/v1/teams/{teamId}} rejects updates on a soft-deleted team.
-     *
-     * <p><b>Request / Input:</b> {@code PUT /api/v1/teams/358999327437344768} (soft-deleted team)
-     * by Marcus with {@code {"description":"Revived","type":"ZOMBIE"}}.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
-     * and {@code message = "Cannot update a deleted team"}; DB {@code status} remains {@code DELETED}.</p>
-     */
     @Test
-    void updateTeam_deletedTeam_returns400AndRemainsDeleted() throws Exception {
+    void updateTeam_deletedTeam_returns404AndRemainsDeleted() throws Exception {
         mockMvc.perform(put("/api/v1/teams/{teamId}", SeedData.TEAM_DELETED_MASTER)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "description", "Revived",
-                                "type", "ZOMBIE"
+                                "type", "PUBLIC"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                .andExpect(jsonPath("$.message").value("Cannot update a deleted team"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Team not found"));
 
         String dbStatus = jdbcTemplate.queryForObject(
                 "SELECT status FROM `team` WHERE team_id = ?", String.class, SeedData.TEAM_DELETED_MASTER);
         assertThat(dbStatus).isEqualTo("DELETED");
     }
 
-    /**
-     * Verifies deleting a team soft-deletes the team row, purges its memberships, evicts Redis keys,
-     * and dispatches {@code DELETE_TEAM} to RabbitMQ.
-     *
-     * <p><b>Request / Input:</b> Warm Team 3 cache via GET, then send
-     * {@code DELETE /api/v1/teams/7650000000003} as Marcus with {@code X-User-Role: ADMIN}.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 200 OK}; DB {@code status="DELETED"}; Team 3 memberships purged;
-     * Redis {@code TEAM_INFO} deleted; RabbitMQ receives {@code DELETE_TEAM}.</p>
-     */
     @Test
-    void deleteTeam_validAdmin_softDeletesTeamPurgesMembershipsEvictsRedisAndEmitsEvent() throws Exception {
+    void deleteTeam_validAdmin_softDeletesTeamAndMembershipsEvictsRedisAndEmitsEvent() throws Exception {
         mockMvc.perform(get("/api/v1/teams")
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .param("teamIds", String.valueOf(SeedData.TEAM_PHOENIX_DESIGN)))
@@ -367,72 +383,55 @@ class TeamControllerTest extends AbstractIntegrationTest {
         InternalEvent<?> event = captureRabbitEvent(routingKey, () ->
                 mockMvc.perform(delete("/api/v1/teams/{teamId}", SeedData.TEAM_PHOENIX_DESIGN)
                                 .header("X-Idempotency-Key", newIdempotencyKey())
-                                .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
-                                .header("X-User-Role", "ADMIN"))
+                                .header("X-User-Id", SeedData.USER_MARCUS_ADMIN))
                         .andExpect(status().isOk())
         );
 
         String dbStatus = jdbcTemplate.queryForObject(
                 "SELECT status FROM `team` WHERE team_id = ?", String.class, SeedData.TEAM_PHOENIX_DESIGN);
-        Integer mbCount = jdbcTemplate.queryForObject(
-                "SELECT COUNT(*) FROM `membership` WHERE team_id = ?", Integer.class, SeedData.TEAM_PHOENIX_DESIGN);
+        Integer activeMbCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM `membership` WHERE team_id = ? AND status = 'ACTIVE'",
+                Integer.class, SeedData.TEAM_PHOENIX_DESIGN);
+        Integer deletedMbCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM `membership` WHERE team_id = ? AND status = 'DELETED'",
+                Integer.class, SeedData.TEAM_PHOENIX_DESIGN);
 
         assertThat(dbStatus).isEqualTo("DELETED");
-        assertThat(mbCount).isZero();
+        assertThat(activeMbCount).isZero();
+        assertThat(deletedMbCount).isPositive();
         assertThat(stringRedisTemplate.hasKey(RedisKey.TEAM_INFO.build(SeedData.TEAM_PHOENIX_DESIGN))).isFalse();
+        assertThat(stringRedisTemplate.hasKey(
+                RedisKey.USER_TEAM_MBS.build(SeedData.USER_MARCUS_ADMIN, SeedData.TEAM_PHOENIX_DESIGN))).isFalse();
         assertThat(event).isNotNull();
         assertThat(event.getEventType()).isEqualTo("DELETE_TEAM");
     }
 
-    /**
-     * Verifies {@code DELETE /api/v1/teams/{teamId}} rejects roles other than {@code OWNER} or {@code ADMIN}.
-     *
-     * <p><b>Request / Input:</b> {@code DELETE /api/v1/teams/7650000000003} with {@code X-User-Role: MEMBER}.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} ({@code "Invalid role"}).</p>
-     */
     @Test
-    void deleteTeam_memberRoleHeader_returns400InvalidRole() throws Exception {
-        mockMvc.perform(delete("/api/v1/teams/{teamId}", SeedData.TEAM_PHOENIX_DESIGN)
+    void deleteTeam_nonAdminMemberWithSpoofedHeader_returns403Forbidden() throws Exception {
+        mockMvc.perform(delete("/api/v1/teams/{teamId}", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-Idempotency-Key", newIdempotencyKey())
-                        .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
-                        .header("X-User-Role", "MEMBER"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("Invalid role"));
+                        .header("X-User-Id", SeedData.USER_JAMES_MEMBER_T1)
+                        .header("X-User-Role", "OWNER"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("Only team OWNER or ADMIN can perform this action"));
     }
 
-    /**
-     * Verifies a non-member supplying a spoofed {@code X-User-Role: OWNER} header cannot delete another team.
-     *
-     * <p><b>Request / Input:</b> {@code DELETE /api/v1/teams/7650000000003} by Sarah (Team 1 only)
-     * with spoofed {@code X-User-Role: OWNER}.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
-     * and {@code message = "User does not belong to this team"}; Team 3 remains active (not {@code DELETED}).</p>
-     */
     @Test
-    void deleteTeam_nonMemberWithSpoofedOwnerHeader_returns400AndLeavesTeamActive() throws Exception {
+    void deleteTeam_nonMemberWithSpoofedOwnerHeader_returns403AndLeavesTeamActive() throws Exception {
         mockMvc.perform(delete("/api/v1/teams/{teamId}", SeedData.TEAM_PHOENIX_DESIGN)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
                         .header("X-User-Role", "OWNER"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                .andExpect(jsonPath("$.message").value("User does not belong to this team"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("You are not a member of this team"));
 
         String dbStatus = jdbcTemplate.queryForObject(
                 "SELECT status FROM `team` WHERE team_id = ?", String.class, SeedData.TEAM_PHOENIX_DESIGN);
         assertThat(dbStatus).isNotEqualTo("DELETED");
     }
 
-    /**
-     * Verifies {@code IdempotencyInterceptor} includes HTTP method in its Redis key:
-     * calling {@code PUT} and {@code DELETE} on the same URI with the same {@code X-Idempotency-Key}
-     * executes both requests independently.
-     *
-     * <p><b>Request / Input:</b> {@code PUT /api/v1/teams/7650000000003} followed by
-     * {@code DELETE /api/v1/teams/7650000000003} reusing the exact same {@code X-Idempotency-Key}.</p>
-     * <p><b>Expected Output:</b> Both requests return HTTP {@code 200 OK} and execute independently;
-     * final DB {@code status} is {@code "DELETED"}.</p>
-     */
     @Test
     void idempotencyInterceptor_putThenDeleteSameUriSameKey_executesBothMethods() throws Exception {
         String sharedIk = newIdempotencyKey();
@@ -443,14 +442,13 @@ class TeamControllerTest extends AbstractIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "description", "Before delete",
-                                "type", "DESIGN"
+                                "type", "PUBLIC"
                         ))))
                 .andExpect(status().isOk());
 
         mockMvc.perform(delete("/api/v1/teams/{teamId}", SeedData.TEAM_PHOENIX_DESIGN)
                         .header("X-Idempotency-Key", sharedIk)
-                        .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
-                        .header("X-User-Role", "ADMIN"))
+                        .header("X-User-Id", SeedData.USER_MARCUS_ADMIN))
                 .andExpect(status().isOk());
 
         String dbStatus = jdbcTemplate.queryForObject(

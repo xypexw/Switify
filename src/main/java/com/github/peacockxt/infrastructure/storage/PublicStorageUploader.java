@@ -1,7 +1,7 @@
 package com.github.peacockxt.infrastructure.storage;
 
 import com.github.peacockxt.dto.response.UploadPolicyResponse;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.exception.AppException;
 import io.minio.MinioClient;
 import io.minio.PostPolicy;
 import io.minio.RemoveObjectArgs;
@@ -78,14 +78,14 @@ public class PublicStorageUploader {
      */
     public String getDownloadUrl(String objectName) {
         if (objectName == null || objectName.isBlank() || objectName.contains("..") || objectName.contains("\\")) {
-            throw new BusinessLogicException("Invalid objectName");
+            throw AppException.badRequest("Invalid objectName");
         }
         // Strip all leading slashes (e.g., "///a.webp" -> "a.webp")
         String cleanKey = objectName.trim().replaceFirst("^/+", "");
 
         // Reject slash-only inputs ("///") and consecutive internal slashes ("a//b.webp")
         if (cleanKey.isBlank() || cleanKey.contains("//")) {
-            throw new BusinessLogicException("Invalid objectName");
+            throw AppException.badRequest("Invalid objectName");
         }
         return normalizeBaseUrl(publicBaseUrl) + "/" + bucketName + "/" + cleanKey;
     }

@@ -2,20 +2,22 @@ package com.github.peacockxt.service.team;
 
 import com.github.peacockxt.dto.event.InternalEvent;
 import com.github.peacockxt.dto.event.TeamPayload;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.TeamChannelRedisDao;
-import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
 import com.github.peacockxt.infrastructure.cache.models.CacheTeam;
+import com.github.peacockxt.infrastructure.constants.RealtimeEvent;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.Team;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.EntityStatus;
+import com.github.peacockxt.models.constant.TeamType;
 import com.github.peacockxt.repository.implementation.TeamRepository;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.UserProvider;
-import jakarta.transaction.Transactional;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import com.github.peacockxt.service.provider.TeamProvider;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -23,63 +25,40 @@ import java.time.LocalDateTime;
 
 @Service
 @Slf4j
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class UpdateTeamService {
+
     private final TeamRepository teamRepository;
     private final TeamChannelRedisDao teamChannelRedisDao;
-    private final UserProvider userProvider;
-    private final MembershipProvider membershipProvider;
+    private final AccessGuard accessGuard;
     private final LocalEventDispatcher localEventDispatcher;
-
-    private final String event_name = "UPDATE_TEAM";
-    private final String UPDATED_STATUS = "UPDATED";
-    private final String DELETED_STATUS = "DELETED";
 
     @Transactional
     public void updateTeamService(Long teamId, Long userId, String description, String type) {
-        if (userId == null || !userProvider.hasUser(userId)) {
-            throw new BusinessLogicException("User does not exist or is invalid");
-        }
+        accessGuard.requireTeamAdmin(userId, teamId);
 
         Team team = teamRepository.getTeamByTeamId(teamId);
-        if (team == null) {
-            throw new BusinessLogicException("Team does not exist");
+        if (team == null || EntityStatus.DELETED.matches(team.getStatus())) {
+            throw AppException.notFound("Team not found");
         }
 
-        // Prevent tombstone resurrection on soft-deleted teams
-        if (DELETED_STATUS.equals(team.getStatus())) {
-            throw new BusinessLogicException("Cannot update a deleted team");
-        }
-
-        // Verify caller actually belongs to this team with OWNER or ADMIN role
-        CacheMembership membership = membershipProvider.getMembershipByUserAndTeam(userId, teamId);
-        if (membership == null) {
-            throw new BusinessLogicException("User does not belong to this team");
-        }
-        if (!"OWNER".equals(membership.getRole()) && !"ADMIN".equals(membership.getRole())) {
-            throw new BusinessLogicException("User does not have permission to update team");
+        if (type != null && !type.isBlank()) {
+            TeamType parsed = TeamType.parse(type);
+            if (parsed == null) {
+                throw AppException.badRequest("Team type must be PUBLIC or PRIVATE");
+            }
+            team.setType(parsed.getValue());
         }
 
         team.setDescription(description);
-        team.setType(type);
-        team.setStatus(UPDATED_STATUS);
+        team.setStatus(EntityStatus.UPDATED.getValue());
         team.setUpdateBy(userId);
         team.setUpdateAt(LocalDateTime.now());
 
         teamRepository.save(team);
         localEventDispatcher.dispatchToRabbitMQ(internalEventBuilder(team));
 
-        CacheTeam cacheTeam = CacheTeam.builder()
-                .teamId(team.getTeamId())
-                .name(team.getName())
-                .description(team.getDescription())
-                .status(team.getStatus())
-                .type(team.getType())
-                .createAt(team.getCreateAt())
-                .updateAt(team.getUpdateAt())
-                .createBy(team.getCreateBy())
-                .updateBy(team.getUpdateBy())
-                .build();
+        CacheTeam cacheTeam = TeamProvider.toCacheTeam(team);
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
@@ -102,7 +81,7 @@ public class UpdateTeamService {
                 .build();
         return InternalEvent.<TeamPayload>builder()
                 .payload(payload)
-                .eventType(event_name)
+                .eventType(RealtimeEvent.UPDATE_TEAM.getEventName())
                 .destination(WebsocketDestination.TEAM.getDestination(team.getTeamId()))
                 .build();
     }

@@ -1,6 +1,6 @@
 # Module: Team (`team`)
 
-> **Scope:** Team creation (auto-bootstrapping creator `OWNER` membership), bulk team reads, team metadata updates, and soft-deletion with cross-module cache cascade cleanup.
+> **Scope:** Team creation (auto-bootstrapping creator `ACTIVE` `OWNER` membership), `PUBLIC`/`PRIVATE` visibility type enforcement, single & bulk team reads with strict `PENDING` filtering, team metadata updates, and soft-deletion with cross-module cache & membership soft-delete cascade.
 
 ---
 
@@ -8,11 +8,13 @@
 
 | Layer | Class / File | Responsibility |
 | :--- | :--- | :--- |
-| Controller | `controller/TeamController.java` | `/api/v1/teams` CRUD & bulk read |
+| Controller | `controller/TeamController.java` | `/api/v1/teams` single read, bulk read, create, update, delete |
 | Services | `service/team/CreateTeamService.java`, `ReadTeamService.java`, `UpdateTeamService.java`, `DeleteTeamService.java` | Use-case logic & `@Transactional` boundaries |
-| Provider | `service/provider/TeamProvider.java` | Read-through `getTeam(teamId)` and `hasTeam(teamId)` |
+| Access Guard | `security/guard/AccessGuard.java` | `requireActiveCaller`, `requireTeamAccess` (rejects `PENDING`/`DELETED`), `requireTeamAdmin` |
+| Pure Provider | `service/provider/TeamProvider.java` | Read-only cached `findById(teamId)` and static `toCacheTeam` mapper |
+| Constants | `models/constant/TeamType.java`, `EntityStatus.java` | Canonical `PUBLIC` / `PRIVATE` parsing and `DEFAULT`/`UPDATED`/`DELETED` statuses |
 | Cache DAO | `infrastructure/cache/TeamChannelRedisDao.java` | `TEAM_INFO` single/batch ops + team channel index cleanup |
-| Cascade DAOs | `PostRedisDao`, `EventRedisDao`, `EmojiRedisDao`, `MembershipProvider` | Invoked by `DeleteTeamService` to purge child indexes |
+| Cascade Services/DAOs | `DeleteMembershipService`, `PostRedisDao`, `EventRedisDao`, `EmojiRedisDao` | Invoked by `DeleteTeamService` to soft-delete memberships and purge child Redis indexes |
 | Cache Model | `infrastructure/cache/models/CacheTeam.java` | 1:1 flat mirror of `team` table |
 | Repository | `repository/implementation/TeamRepository.java` | `getTeamByTeamId`, `getTeamsByTeamIds` |
 | Entity | `models/Team.java` | MySQL `team` table (`idx_team_name` on `name`) |
@@ -25,10 +27,13 @@ Base path: `/api/v1/teams`
 
 | Method | Path | `@Idempotent` | Required Headers | Request / Query | Response |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| `GET` | `/api/v1/teams` | No | `X-User-Id` *(bound `required = false` so service returns HTTP `400`)* | `?teamIds=1,2,3` (max `100`) | `200 OK` -> `List<TeamResponse>` |
+| `GET` | `/api/v1/teams` | No | `X-User-Id` *(bound `required = false`; service returns `401` if missing)* | `?teamIds=1,2,3` (max `100`) | `200 OK` -> `List<TeamResponse>` *(filters out non-member, `PENDING`, `DELETED` memberships, and deleted teams)* |
+| `GET` | `/api/v1/teams/{teamId}` | No | `X-User-Id` *(bound `required = false`; service returns `401` if missing)* | — | `200 OK` -> `TeamResponse` *(`403` for non-member/`PENDING`/`DELETED`, `404` for deleted/unknown team)* |
 | `POST` | `/api/v1/teams` | **Yes** | `X-Idempotency-Key`, `X-User-Id` | `CreateTeamRequest(name, description, type)` | `201 Created` |
 | `PUT` | `/api/v1/teams/{teamId}` | **Yes** | `X-Idempotency-Key`, `X-User-Id` | `UpdateTeamRequest(description, type)` | `200 OK` |
-| `DELETE` | `/api/v1/teams/{teamId}` | **Yes** | `X-Idempotency-Key`, `X-User-Id`, `X-User-Role` | — | `200 OK` |
+| `DELETE` | `/api/v1/teams/{teamId}` | **Yes** | `X-Idempotency-Key`, `X-User-Id` *(optional `X-User-Role` ignored)* | — | `200 OK` |
+
+- **`team.type` (`TeamType`):** Strictly `PUBLIC` or `PRIVATE` (case-insensitive input normalized to uppercase; defaults to `PUBLIC` if blank on create; invalid values return `400 VALIDATION_ERROR`).
 
 ---
 
@@ -42,21 +47,24 @@ Base path: `/api/v1/teams`
 
 ## 4. Authorization & Validation Rules
 
-- **Bulk Read (`ReadTeamService`):** Requires authenticated existing user (`X-User-Id` verified via `UserProvider.hasUser`), rejects `teamIds.size() > 100` (`MAX_BULK_TEAMS`), deduplicates non-null IDs via `LinkedHashSet`, **scopes results strictly to teams where `membershipProvider.getMembershipByUserAndTeam(userId, teamId) != null`** (IDOR protection), skips `DELETED` teams, and never caches `DELETED` rows from MySQL (prevents cache pollution).
-- **Create (`CreateTeamService`):** Rejects null or blank `name` (`400`) and validates `userId != null && userProvider.hasUser(userId)`.
-- **Update (`UpdateTeamService`):** Validates user exists, team exists, `team.status != "DELETED"` (prevents tombstone resurrection), and verifies actual membership via `membershipProvider.getMembershipByUserAndTeam(userId, teamId)` with role `"OWNER"` or `"ADMIN"`.
-- **Delete (`DeleteTeamService`):** Validates user exists, fast-fails if `X-User-Role` header is not `"OWNER"`/`"ADMIN"`, verifies team exists and is not already `"DELETED"`, and **cross-checks actual team membership and `"OWNER"`/`"ADMIN"` role via `MembershipProvider`** (prevents spoofed `X-User-Role` header bypass).
+- **Single Read (`ReadTeamService.getTeamById`):** Delegates to `accessGuard.requireTeamAccess(userId, teamId)` — returns `401` if unauthenticated, `404` if team is missing or `DELETED`, and `403 FORBIDDEN` if the caller is a non-member, `PENDING`, or `DELETED`.
+- **Bulk Read (`ReadTeamService.getTeamForBulkAPI`):** Calls `accessGuard.requireActiveCaller(userId)` (`401`/`403`), rejects `teamIds.size() > 100` (`400 VALIDATION_ERROR`), deduplicates non-null IDs via `LinkedHashSet`, **retains only team IDs where `membershipProvider.findByUserAndTeam(userId, id)` has `status == ACTIVE`** (silently excluding `PENDING`, `DELETED`, and foreign teams), skips `DELETED` teams, and never caches `DELETED` rows from MySQL.
+- **Create (`CreateTeamService`):** `@Valid CreateTeamRequest` rejects blank `name` (`400 VALIDATION_ERROR`), validates `accessGuard.requireActiveCaller(userId)` (`401`/`403`), and validates `TeamType` (`PUBLIC` or `PRIVATE`, `400 VALIDATION_ERROR`).
+- **Update (`UpdateTeamService`):** Enforces `accessGuard.requireTeamAdmin(userId, teamId)` (`404` if missing/deleted team, `403` if non-member/`PENDING`/non-admin), validates optional `type` against `TeamType` (`400`), and updates metadata.
+- **Delete (`DeleteTeamService`):** Enforces `accessGuard.requireTeamAdmin(userId, teamId)` — completely ignores any client-supplied `X-User-Role` header to prevent spoofing.
 
 ---
 
 ## 5. Internal Execution Flows
 
-### 5.1 Bulk Read (`ReadTeamService.getTeamForBulkAPI`)
-1. Validates `userId != null && userProvider.hasUser(userId)`; returns `[]` on empty list and rejects `> 100` IDs.
-2. Deduplicates non-null `teamIds` preserving order and keeps only IDs where `membershipProvider.getMembershipByUserAndTeam(userId, id) != null`.
-3. Calls `teamChannelRedisDao.getAllTeamInfo(uniqueIds)` (`MGET`) into `Map<Long, CacheTeam> teamMap`.
-4. Collects `missingIds` not present in `teamMap`, queries `teamRepository.getTeamsByTeamIds(missingIds)`, skips any `status == "DELETED"` entities (never writes `DELETED` rows to Redis), and batch-caches active entries via `teamChannelRedisDao.saveTeamInfoBatch(toCache)`.
-5. Iterates `uniqueIds` in original order and emits `TeamResponse` skipping any entry where `"DELETED".equals(team.getStatus())`.
+### 5.1 Single & Bulk Read (`ReadTeamService`)
+- **`getTeamById(userId, teamId)`:** Calls `accessGuard.requireTeamAccess(userId, teamId)` and maps the returned verified `CacheTeam` directly to `TeamResponse`.
+- **`getTeamForBulkAPI(userId, teamIds)`:**
+  1. Verifies active caller via `accessGuard.requireActiveCaller(userId)`; returns `[]` on empty list and rejects `> 100` IDs.
+  2. Deduplicates non-null `teamIds` preserving order and keeps only IDs where `membershipProvider.findByUserAndTeam(userId, id)` is present and `MembershipStatus.isActive(m.getStatus())`.
+  3. Calls `teamChannelRedisDao.getAllTeamInfo(uniqueIds)` (`MGET`) into `Map<Long, CacheTeam> teamMap`.
+  4. Queries `teamRepository.getTeamsByTeamIds(missingIds)` for misses, skips `DELETED` rows (never writes `DELETED` rows to Redis), and batch-caches active teams via `teamChannelRedisDao.saveTeamInfoBatch(toCache)`.
+  5. Returns ordered `List<TeamResponse>` skipping any `DELETED` entries.
 
 ### 5.2 Create Team (`CreateTeamService.createTeam`)
 
@@ -64,30 +72,32 @@ Base path: `/api/v1/teams`
 sequenceDiagram
     participant Ctrl as TeamController
     participant Svc as CreateTeamService
+    participant Guard as AccessGuard
     participant DB as TeamRepository
     participant MBS as CreateMembershipService
     participant Disp as LocalEventDispatcher
     participant Redis as TeamChannelRedisDao
 
     Ctrl->>Svc: createTeam(userId, description, name, type)
-    Svc->>Svc: Validate userProvider.hasUser(userId)
-    Svc->>DB: save(Team{snowflakeId, status="DEFAULT"})
-    Svc->>MBS: createMembership(userId, teamId, "OWNER")
+    Svc->>Guard: requireActiveCaller(userId)
+    Svc->>Svc: Parse TeamType (PUBLIC | PRIVATE)
+    Svc->>DB: save(Team{snowflakeId, status="DEFAULT", type})
+    Svc->>MBS: createOwnerMembership(userId, teamId)
     Svc->>Disp: dispatchToRabbitMQ(CREATE_TEAM -> /topic/team.{teamId})
     Note over DB,Redis: Transaction commits
     Disp-->>Disp: afterCommit -> publish CREATE_TEAM to RabbitMQ
     Svc-->>Redis: afterCommit -> saveTeamInfo(CacheTeam)
-    MBS-->>MBS: afterCommit -> cache OWNER membership
+    MBS-->>MBS: afterCommit -> cache ACTIVE OWNER membership (MBS_INFO + USER_TEAM_MBS)
 ```
 
 ### 5.3 Update Team (`UpdateTeamService.updateTeamService`)
-1. Validates user, active non-`DELETED` team, and `OWNER`/`ADMIN` membership via `MembershipProvider`.
+1. Enforces `accessGuard.requireTeamAdmin(userId, teamId)` and validates `TeamType` when `type` is provided.
 2. Updates `description`, `type`, `status = "UPDATED"`, `updateBy`, `updateAt`, persists to MySQL, and dispatches `UPDATE_TEAM` to `/topic/team.{teamId}` via `LocalEventDispatcher`.
 3. On `afterCommit()`, overwrites `TEAM_INFO` via `teamChannelRedisDao.saveTeamInfo(cacheTeam)`.
 
 ### 5.4 Delete Team & Cascade Purge (`DeleteTeamService.deleteTeam`)
-1. Inside `@Transactional`: validates user, `X-User-Role` hint, active non-`DELETED` team, and verified `OWNER`/`ADMIN` membership via `MembershipProvider`; sets `team.status = "DELETED"`, saves `Team`.
-2. Calls `membershipProvider.getMembershipIdsFromTeam(teamId)` and `membershipProvider.deleteBulkMembership(membershipIds, teamId)` (hard-deletes all team memberships in MySQL and registers `afterCommit` removal of `MBS_INFO`, per-user `USER_MBS` entries, and `MBS_IN_TEAMS`).
+1. Inside `@Transactional`: enforces `accessGuard.requireTeamAdmin(userId, teamId)`, sets `team.status = "DELETED"`, saves `Team`.
+2. Calls `deleteMembershipService.softDeleteTeamMemberships(teamId)` — bulk soft-deletes all non-deleted team memberships (`status = "DELETED"`) in MySQL and registers `afterCommit` eviction of `MBS_INFO`, `USER_TEAM_MBS`, per-user `USER_MBS` entries, and `MBS_IN_TEAMS`.
 3. Dispatches `DELETE_TEAM` to `/topic/team.{teamId}` via `LocalEventDispatcher` (fires `afterCommit()`).
 4. Registers `afterCommit()` cascade cleanup on Redis:
    - `teamChannelRedisDao.deleteTeamInfo(teamId)` (`TEAM_INFO`)
@@ -110,5 +120,5 @@ sequenceDiagram
 
 ## 7. Known Caveats & Invariants
 
-- `TeamProvider.hasTeam(teamId)` returns `true` if a row exists in DB/cache regardless of `status == "DELETED"`. Downstream services/policies requiring active-only checks should inspect `team.getStatus()`.
-- Child channels' message indexes (`CHANNEL_MSG_INDEX`) and posts' comment indexes (`POST_COMMENT_INDEX`) are not individually enumerated on team deletion; they expire naturally via their 3-day TTL.
+- `TeamProvider.findById(teamId)` is a pure data lookup and may return a `DELETED` row; always use `AccessGuard.requireActiveTeam(teamId)` or `requireTeamAccess(userId, teamId)` when enforcing active-team invariants.
+- Child channels' message indexes (`CHANNEL_MSG_INDEX`) and posts' comment indexes (`POST_COMMENT_INDEX`) are not individually enumerated on team deletion; they expire naturally via their 3-day TTL while `AccessGuard` immediately blocks access once the parent team is `DELETED`.

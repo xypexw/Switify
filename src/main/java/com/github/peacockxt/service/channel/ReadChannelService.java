@@ -3,14 +3,12 @@ package com.github.peacockxt.service.channel;
 import com.github.peacockxt.dto.response.ChannelResponse;
 import com.github.peacockxt.infrastructure.cache.TeamChannelRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheChannel;
-import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
-import com.github.peacockxt.infrastructure.cache.models.CacheTeam;
 import com.github.peacockxt.models.Channel;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.ChannelRepository;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.TeamProvider;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import com.github.peacockxt.service.provider.ChannelProvider;
+import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -18,32 +16,18 @@ import org.springframework.stereotype.Service;
 import java.util.*;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class ReadChannelService {
+
+    private static final int CACHE_LIMIT = 500;
+    private static final int PAGE_LIMIT = 40;
+
     private final ChannelRepository channelRepository;
     private final TeamChannelRedisDao teamChannelRedisDao;
-    private final int cacheLimit = 500;
-    private final int limit = 40;
-    private final String DELETE_STATUS = "DELETED";
+    private final AccessGuard accessGuard;
 
-    private final TeamProvider teamProvider;
-    private final MembershipProvider membershipProvider;
-
-    public List<ChannelResponse> readChannels(Long teamId, Long membershipId, Long userId, Long cursorId) {
-        CacheTeam team = teamProvider.getTeam(teamId);
-        if (team == null || DELETE_STATUS.equals(team.getStatus())) {
-            throw new BusinessLogicException("No team found");
-        }
-        CacheMembership membership = membershipProvider.getMembership(membershipId);
-        if (membership == null) {
-            throw new BusinessLogicException("No membership found");
-        }
-        boolean isCorrectTeam = membership.getTeamId().equals(team.getTeamId());
-        boolean isOwner = membership.getUserId().equals(userId);
-
-        if (!isCorrectTeam || !isOwner) {
-            throw new BusinessLogicException("You are not allowed to read this channel");
-        }
+    public List<ChannelResponse> readChannels(Long teamId, Long userId, Long cursorId) {
+        accessGuard.requireTeamMember(userId, teamId);
 
         List<Long> channelIds = getChannelIds(teamId, cursorId);
         if (channelIds.isEmpty()) {
@@ -54,21 +38,21 @@ public class ReadChannelService {
     }
 
     List<Long> getChannelIds(Long teamId, Long cursorId) {
-        Set<Long> cachedChannelIds = teamChannelRedisDao.getChannelIdsBeforeCursor(teamId, cursorId, limit);
+        Set<Long> cachedChannelIds = teamChannelRedisDao.getChannelIdsBeforeCursor(teamId, cursorId, PAGE_LIMIT);
         if (cachedChannelIds != null && !cachedChannelIds.isEmpty()) {
             return new ArrayList<>(cachedChannelIds);
         }
 
         if (cursorId == null) {
-            Pageable pageable = PageRequest.of(0, cacheLimit);
+            Pageable pageable = PageRequest.of(0, CACHE_LIMIT);
             List<Long> idList = channelRepository.getIndexByChannelIdAndCursorId(teamId, Long.MAX_VALUE, pageable);
             if (idList == null || idList.isEmpty()) {
                 return Collections.emptyList();
             }
             teamChannelRedisDao.saveChannelIndexesBatch(teamId, idList);
-            return idList.subList(0, Math.min(idList.size(), limit));
+            return idList.subList(0, Math.min(idList.size(), PAGE_LIMIT));
         } else {
-            Pageable pageable = PageRequest.of(0, limit);
+            Pageable pageable = PageRequest.of(0, PAGE_LIMIT);
             List<Long> idList = channelRepository.getIndexByChannelIdAndCursorId(teamId, cursorId, pageable);
             return (idList == null) ? Collections.emptyList() : idList;
         }
@@ -100,7 +84,7 @@ public class ReadChannelService {
             List<Channel> channelInDb = channelRepository.getChannelsByChannelIdIn(missingIds);
             List<CacheChannel> toCache = new ArrayList<>(channelInDb.size());
             for (Channel entity : channelInDb) {
-                CacheChannel cacheChannel = toCacheChannel(entity);
+                CacheChannel cacheChannel = ChannelProvider.toCacheChannel(entity);
                 channelPool.put(cacheChannel.getChannelId(), cacheChannel);
                 toCache.add(cacheChannel);
             }
@@ -122,7 +106,7 @@ public class ReadChannelService {
     List<ChannelResponse> channelResponsesListBuilder(List<CacheChannel> channels) {
         List<ChannelResponse> result = new ArrayList<>();
         for (CacheChannel channel : channels) {
-            if (channel != null && !DELETE_STATUS.equals(channel.getStatus())) {
+            if (channel != null && !EntityStatus.DELETED.matches(channel.getStatus())) {
                 ChannelResponse channelResponse = new ChannelResponse();
                 channelResponse.setChannelId(channel.getChannelId().toString());
                 channelResponse.setName(channel.getName());
@@ -133,19 +117,5 @@ public class ReadChannelService {
             }
         }
         return result;
-    }
-
-    private CacheChannel toCacheChannel(Channel entity) {
-        return CacheChannel.builder()
-                .channelId(entity.getChannelId())
-                .name(entity.getName())
-                .description(entity.getDescription())
-                .status(entity.getStatus())
-                .createBy(entity.getCreateBy())
-                .updateBy(entity.getUpdateBy())
-                .createAt(entity.getCreateAt())
-                .updateAt(entity.getUpdateAt())
-                .teamId(entity.getTeamId())
-                .build();
     }
 }

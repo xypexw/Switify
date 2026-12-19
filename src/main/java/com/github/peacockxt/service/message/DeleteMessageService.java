@@ -2,13 +2,16 @@ package com.github.peacockxt.service.message;
 
 import com.github.peacockxt.dto.event.InternalEvent;
 import com.github.peacockxt.dto.event.MessagePayload;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.MessageRedisDao;
+import com.github.peacockxt.infrastructure.constants.RealtimeEvent;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.Message;
-import com.github.peacockxt.policy.MessagePolicy;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.MessageRepository;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -16,27 +19,36 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.LocalDateTime;
+import java.util.Objects;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 @Slf4j
 public class DeleteMessageService {
 
-    private static final String STATUS_DELETED = "DELETED";
     private static final String DELETED_CONTENT = "Message has been deleted";
-    private static final String EVENT_NAME = "DELETE_MESSAGE";
+
     private final MessageRepository messageRepository;
     private final MessageRedisDao messageRedisDao;
-    private final MessagePolicy messagePolicy;
-
+    private final AccessGuard accessGuard;
     private final LocalEventDispatcher localEventDispatcher;
 
     @Transactional
-    public void deleteMessage(Long channelId, Long messageId, Long userId, Long membershipId) {
-        Message message = messageRepository.getMessagesByMessageId(messageId);
-        messagePolicy.validateCanDeleteMessage(channelId, message, userId, membershipId);
+    public void deleteMessage(Long channelId, Long messageId, Long userId) {
+        accessGuard.requireChannelAccess(userId, channelId, null, false);
 
-        message.setStatus(STATUS_DELETED);
+        Message message = messageRepository.getMessagesByMessageId(messageId);
+        if (message == null || !Objects.equals(channelId, message.getChannelId())) {
+            throw AppException.notFound("Message not found in this channel");
+        }
+        if (!Objects.equals(userId, message.getSenderId())) {
+            throw AppException.forbidden("Only the sender can delete this message");
+        }
+        if (EntityStatus.DELETED.matches(message.getStatus())) {
+            throw AppException.conflict("Message is already deleted");
+        }
+
+        message.setStatus(EntityStatus.DELETED.getValue());
         message.setUpdateAt(LocalDateTime.now());
         message.setContent(DELETED_CONTENT);
 
@@ -62,7 +74,7 @@ public class DeleteMessageService {
                 .build();
 
         return InternalEvent.<MessagePayload>builder()
-                .eventType(EVENT_NAME)
+                .eventType(RealtimeEvent.DELETE_MESSAGE.getEventName())
                 .payload(payload)
                 .destination(WebsocketDestination.CHANNEL.getDestination(channelId))
                 .build();

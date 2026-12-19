@@ -10,7 +10,8 @@
 | :--- | :--- | :--- |
 | Controller | `controller/DirectMessageController.java` | `/api/v1/private-sessions/{sessionId}/messages` endpoints |
 | Services | `service/directmessage/CreateDirectMessageService.java`, `ReadDirectMessageService.java`, `UpdateDirectMessageService.java`, `DeleteDirectMessageService.java` | Use-case flows |
-| Providers | `service/provider/PrivateSessionProvider.java`, `UserProvider.java`, `DirectMessageProvider.java` | Session participant validation & cached lookups |
+| Access Guard | `security/guard/AccessGuard.java` | `requireSessionParticipant(userId, sessionId)` (`404` missing/deleted session, `403` non-participant) |
+| Pure Provider | `service/provider/DirectMessageProvider.java` | Read-only cached `findById(messageId)` and `toCacheDirectMessage` mapper |
 | Cache DAO | `infrastructure/cache/DirectMessageRedisDao.java` | `SESSION_MSG_INDEX` ZSET + `DIRECT_MESSAGE_DATA` |
 | Cache Model | `infrastructure/cache/models/CacheDirectMessage.java` | 1:1 flat mirror of `direct_message` table |
 | Repository | `repository/implementation/DirectMessageRepository.java` | `getMessageIdsByCursorId`, `getDirectMessagesByMessageIdIn`, `getDirectMessageByMessageId` |
@@ -40,12 +41,12 @@ Base path: `/api/v1/private-sessions/{sessionId}/messages`
 
 ---
 
-## 4. Authorization Rules
+## 4. Authorization Rules (`AccessGuard` + `@Valid`)
 
-- **Read (`ReadDirectMessageService`):** Verifies `privateSession != null`, `userProvider.hasUser(userId)`, and **participant membership** (`userId.equals(connectorId) || userId.equals(receiverId)`).
-- **Create (`CreateDirectMessageService`):** Rejects null/blank `content` (`400`), verifies `userProvider.hasUser(senderId)`, `privateSession != null`, and **participant membership** (`senderId` is `connectorId` or `receiverId`). When `replyToId != null`, verifies `replyTarget` exists (`DirectMessageProvider`), `replyTarget.sessionId == privateSessionId` (cross-session IDOR guard), and `replyTarget.status != "DELETED"`.
-- **Update (`UpdateDirectMessageService`):** Rejects null/blank `content`, verifies `privateSession != null`, participant membership, message exists, `privateSessionId.equals(message.sessionId)` (cross-session IDOR guard), **sender-only ownership** (`currentUserId.equals(message.senderId)`), and `message.status != "DELETED"` (blocks tombstone resurrection).
-- **Delete (`DeleteDirectMessageService`):** Verifies `privateSession != null`, participant membership, message exists, `privateSessionId.equals(message.sessionId)` (cross-session IDOR guard), **sender-only ownership** (`currentUserId.equals(message.senderId)`), and `message.status != "DELETED"` (blocks duplicate deletion & redundant broadcasts).
+- **Read (`ReadDirectMessageService`):** `accessGuard.requireSessionParticipant(userId, sessionId)` (`404 NOT_FOUND` if missing/deleted session, `403 FORBIDDEN` if not `connectorId` or `receiverId`).
+- **Create (`CreateDirectMessageService`):** `@Valid` rejects null/blank `content` (`400 VALIDATION_ERROR`); `accessGuard.requireSessionParticipant(senderId, privateSessionId)` (`404`/`403`); when `replyToId != null`, verifies `directMessageProvider.findById(replyToId)` exists (`404`), belongs to `privateSessionId` (`404`), and is not `DELETED` (`409 CONFLICT`).
+- **Update (`UpdateDirectMessageService`):** `@Valid` rejects null/blank `content` (`400`); `accessGuard.requireSessionParticipant(currentUserId, privateSessionId)`; verifies message exists & belongs to `privateSessionId` (`404 NOT_FOUND`), sender-only (`403 FORBIDDEN`), and `message.status != "DELETED"` (`409 CONFLICT`).
+- **Delete (`DeleteDirectMessageService`):** `accessGuard.requireSessionParticipant(currentUserId, privateSessionId)`; verifies message exists & belongs to `privateSessionId` (`404 NOT_FOUND`), sender-only (`403 FORBIDDEN`), and `message.status != "DELETED"` (`409 CONFLICT`).
 
 ---
 
@@ -53,7 +54,7 @@ Base path: `/api/v1/private-sessions/{sessionId}/messages`
 
 ### 5.1 Read Direct Messages (`ReadDirectMessageService.readDirectMessage`)
 - Constants: `defaultLimit = 50`, `cacheLimit = 300`.
-1. Loads `CachePrivateSession` via `PrivateSessionProvider`, checks user exists and caller is a session participant.
+1. Validates active session & participant membership via `accessGuard.requireSessionParticipant(userId, sessionId)`.
 2. **Index lookup (`getDirectMessageIndex`):**
    - Reads `directMessageRedisDao.getMessageIdsBeforeCursor(sessionId, cursorId, 50)`.
    - On miss & `cursorId == null`: queries MySQL top `300` IDs (`id < Long.MAX_VALUE ORDER BY id DESC`), calls `saveMessageIndexes(sessionId, indexes)` to warm `SESSION_MSG_INDEX`, returns top `50`.

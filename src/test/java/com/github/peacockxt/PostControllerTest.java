@@ -75,7 +75,7 @@ class PostControllerTest extends AbstractIntegrationTest {
      * 3) {@code 400 Bad Request} ({@code "Post does not belong to this team"}).</p>
      */
     @Test
-    void getPostById_activeSucceedsAndDeletedOrCrossTeamReturns400() throws Exception {
+    void getPostById_activeSucceedsAndDeletedOrCrossTeamReturns404() throws Exception {
         mockMvc.perform(get("/api/v1/teams/{teamId}/posts/{postId}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.POST_T1_MAIN)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
@@ -87,30 +87,26 @@ class PostControllerTest extends AbstractIntegrationTest {
                         SeedData.TEAM_PHOENIX_DEV, SeedData.POST_T1_DELETED)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM1_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("Post has been deleted"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Post not found"));
 
         mockMvc.perform(get("/api/v1/teams/{teamId}/posts/{postId}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.POST_T2_SALES)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM1_ADMIN))
-                .andExpect(status().isBadRequest())
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
                 .andExpect(jsonPath("$.message").value("Post does not belong to this team"));
     }
 
-    /**
-     * Verifies reading posts with a mismatched membership (wrong team) returns HTTP 400.
-     *
-     * <p><b>Request / Input:</b> {@code GET /api/v1/teams/7650000000001/posts} using Marcus's Team 2 membership.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} ({@code "BUSINESS_RULE_VIOLATION"}).</p>
-     */
     @Test
-    void getPosts_wrongTeamMembership_returns400() throws Exception {
-        mockMvc.perform(get("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
-                        .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
+    void getPosts_nonMember_returns403() throws Exception {
+        mockMvc.perform(get("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_SALES)
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM2_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
     }
 
     /**
@@ -160,7 +156,7 @@ class PostControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request}.</p>
      */
     @Test
-    void createPost_readerWithOwnMembership_returns400() throws Exception {
+    void createPost_readerWithOwnMembership_returns403() throws Exception {
         mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MAYA_READER)
@@ -170,22 +166,12 @@ class PostControllerTest extends AbstractIntegrationTest {
                                 "title", "Blocked Reader Post",
                                 "description", "Should fail"
                         ))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
     }
 
-    /**
-     * Verifies fake or foreign-team {@code X-Membership-Id} cannot bypass team membership
-     * or {@code READER} permission checks on post creation.
-     *
-     * <p><b>Request / Input:</b>
-     * 1) Michael (Team 2 only) calling {@code POST /api/v1/teams/7650000000001/posts} with fake membership ID;
-     * 2) Maya ({@code READER}) calling the same endpoint with fake membership ID;
-     * 3) Michael calling the same endpoint with his real Team 2 membership ID.</p>
-     * <p><b>Expected Output:</b> All three requests return HTTP {@code 400 Bad Request} with
-     * {@code error = "BUSINESS_RULE_VIOLATION"}; none of the posts are persisted in MySQL.</p>
-     */
     @Test
-    void createPost_fakeOrForeignMembershipId_returns400AndDoesNotPersist() throws Exception {
+    void createPost_fakeOrForeignMembershipId_returns403AndDoesNotPersist() throws Exception {
         // 1) Non-member with fake membership ID
         mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -196,8 +182,8 @@ class PostControllerTest extends AbstractIntegrationTest {
                                 "title", "Non-Member Spoofed Post",
                                 "description", "Should be rejected"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
         // 2) READER with fake membership ID
         mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
@@ -209,8 +195,8 @@ class PostControllerTest extends AbstractIntegrationTest {
                                 "title", "Reader Spoofed Post",
                                 "description", "Should be rejected"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
         // 3) Team 2 member passing real Team 2 membership against Team 1 URL
         mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
@@ -222,8 +208,8 @@ class PostControllerTest extends AbstractIntegrationTest {
                                 "title", "Cross-Team Post",
                                 "description", "Should be rejected"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
         Integer count = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM `post` WHERE title IN ('Non-Member Spoofed Post', 'Reader Spoofed Post', 'Cross-Team Post')",
@@ -231,15 +217,6 @@ class PostControllerTest extends AbstractIntegrationTest {
         assertThat(count).isZero();
     }
 
-    /**
-     * Verifies null or blank {@code title} returns HTTP 400 instead of HTTP 500 DB constraint error.
-     *
-     * <p><b>Request / Input:</b>
-     * 1) {@code POST /api/v1/teams/7650000000001/posts} with {@code {"title":null,"description":"desc"}};
-     * 2) {@code POST /api/v1/teams/7650000000001/posts} with {@code {"title":"   ","description":"desc"}}.</p>
-     * <p><b>Expected Output:</b> Both requests return HTTP {@code 400 Bad Request} with
-     * {@code error = "BUSINESS_RULE_VIOLATION"}.</p>
-     */
     @Test
     void createPost_nullOrBlankTitle_returns400() throws Exception {
         mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
@@ -249,7 +226,7 @@ class PostControllerTest extends AbstractIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"title\":null,\"description\":\"desc\"}"))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
 
         mockMvc.perform(post("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -258,7 +235,7 @@ class PostControllerTest extends AbstractIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"title\":\"   \",\"description\":\"desc\"}"))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
     }
 
     /**
@@ -305,7 +282,7 @@ class PostControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request}.</p>
      */
     @Test
-    void updatePost_byNonCreator_returns400() throws Exception {
+    void updatePost_byNonCreator_returns403() throws Exception {
         mockMvc.perform(put("/api/v1/teams/{teamId}/posts/{postId}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.POST_T1_BY_JAMES)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -316,19 +293,12 @@ class PostControllerTest extends AbstractIntegrationTest {
                                 "title", "Unauthorized edit",
                                 "description", "nope"
                         ))))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
     }
 
-    /**
-     * Verifies {@code PUT} on a soft-deleted post is rejected with HTTP 400 and does not resurrect it.
-     *
-     * <p><b>Request / Input:</b> Warm Team 1 ZSET -> soft-delete {@code POST_T1_BY_JAMES} as James ->
-     * send {@code PUT /api/v1/teams/7650000000001/posts/7650004000002} as James.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
-     * and {@code message = "Cannot update a deleted post"}; DB {@code status} remains {@code DELETED}.</p>
-     */
     @Test
-    void updatePost_deletedPost_returns400AndRemainsDeleted() throws Exception {
+    void updatePost_deletedPost_returns409AndRemainsDeleted() throws Exception {
         mockMvc.perform(get("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-User-Id", SeedData.USER_JAMES_MEMBER_T1)
                         .header("X-Membership-Id", SeedData.MBS_JAMES_TEAM1_MEMBER))
@@ -351,8 +321,8 @@ class PostControllerTest extends AbstractIntegrationTest {
                                 "title", "Resurrected Post",
                                 "description", "Should be rejected"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONFLICT"))
                 .andExpect(jsonPath("$.message").value("Cannot update a deleted post"));
 
         assertThat(jdbcTemplate.queryForObject(
@@ -405,27 +375,18 @@ class PostControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request}.</p>
      */
     @Test
-    void deletePost_byNonCreatorLeader_returns400() throws Exception {
+    void deletePost_byNonCreatorLeader_returns403() throws Exception {
         mockMvc.perform(delete("/api/v1/teams/{teamId}/posts/{postId}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.POST_T1_BY_JAMES)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
                         .header("X-Membership-Id", SeedData.MBS_SARAH_TEAM1_LEADER))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
     }
 
-    /**
-     * Verifies cross-team Admin DELETE IDOR is blocked: Team 1 ADMIN cannot delete Team 2's post
-     * via Team 1's URL, keeping DB and Team 2's Redis ZSET intact.
-     *
-     * <p><b>Request / Input:</b> Warm Team 2 post ZSET, then send
-     * {@code DELETE /api/v1/teams/7650000000001/posts/7650004000006} (Team 2 post) with Marcus's Team 1 ADMIN membership.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
-     * and {@code message = "Post does not belong to this team"}; Team 2's post remains active in DB
-     * and present in Team 2's Redis {@code TEAM_POST_INDEX} ZSET.</p>
-     */
     @Test
-    void deletePost_crossTeamAdminIdor_returns400AndPreservesForeignPostAndZset() throws Exception {
+    void deletePost_crossTeamAdminIdor_returns404AndPreservesForeignPostAndZset() throws Exception {
         mockMvc.perform(get("/api/v1/teams/{teamId}/posts", SeedData.TEAM_PHOENIX_SALES)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM2_ADMIN))
@@ -436,9 +397,9 @@ class PostControllerTest extends AbstractIntegrationTest {
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM1_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                .andExpect(jsonPath("$.message").value("Post does not belong to this team"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Post not found in this team"));
 
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM `post` WHERE post_id = ?", String.class, SeedData.POST_T2_SALES))

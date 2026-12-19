@@ -3,13 +3,11 @@ package com.github.peacockxt.service.directmessage;
 import com.github.peacockxt.dto.response.DirectMessageResponse;
 import com.github.peacockxt.infrastructure.cache.DirectMessageRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheDirectMessage;
-import com.github.peacockxt.infrastructure.cache.models.CachePrivateSession;
 import com.github.peacockxt.models.DirectMessage;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
 import com.github.peacockxt.repository.implementation.DirectMessageRepository;
-import com.github.peacockxt.service.provider.PrivateSessionProvider;
-import com.github.peacockxt.service.provider.UserProvider;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import com.github.peacockxt.service.provider.DirectMessageProvider;
+import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.stereotype.Service;
@@ -17,29 +15,19 @@ import org.springframework.stereotype.Service;
 import java.util.*;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class ReadDirectMessageService {
+
+    private static final int CACHE_LIMIT = 300;
+    private static final int DEFAULT_LIMIT = 50;
+    private static final Pageable PAGEABLE = PageRequest.of(0, DEFAULT_LIMIT);
+
     private final DirectMessageRepository directMessageRepository;
     private final DirectMessageRedisDao directMessageRedisDao;
-    private final PrivateSessionProvider privateSessionProvider;
-    private final UserProvider userProvider;
-    private final int cacheLimit = 300;
-    private final int defaultLimit = 50;
-    private final Pageable pageable = PageRequest.of(0, defaultLimit);
+    private final AccessGuard accessGuard;
 
     public List<DirectMessageResponse> readDirectMessage(Long sessionId, Long cursor, Long userId) {
-        CachePrivateSession privateSession = privateSessionProvider.getPrivateSession(sessionId);
-        if (privateSession == null) {
-            throw new BusinessLogicException("Session Not Found");
-        }
-        if (!userProvider.hasUser(userId)) {
-            throw new BusinessLogicException("User Not Found");
-        }
-        boolean isParticipant = userId.equals(privateSession.getConnectorId())
-                || userId.equals(privateSession.getReceiverId());
-        if (!isParticipant) {
-            throw new BusinessLogicException("User does not belong to this session");
-        }
+        accessGuard.requireSessionParticipant(userId, sessionId);
 
         List<Long> indexes = getDirectMessageIndex(sessionId, cursor);
         if (indexes.isEmpty()) {
@@ -51,10 +39,10 @@ public class ReadDirectMessageService {
     }
 
     private List<Long> getDirectMessageIndex(Long sessionId, Long cursorId) {
-        Set<Long> messageIds = directMessageRedisDao.getMessageIdsBeforeCursor(sessionId, cursorId, defaultLimit);
+        Set<Long> messageIds = directMessageRedisDao.getMessageIdsBeforeCursor(sessionId, cursorId, DEFAULT_LIMIT);
         if (messageIds == null || messageIds.isEmpty()) {
             if (cursorId == null) {
-                Pageable pageableForCacheMiss = PageRequest.of(0, cacheLimit);
+                Pageable pageableForCacheMiss = PageRequest.of(0, CACHE_LIMIT);
                 List<Long> indexes = directMessageRepository.getMessageIdsByCursorId(
                         sessionId, Long.MAX_VALUE, pageableForCacheMiss
                 );
@@ -62,10 +50,10 @@ public class ReadDirectMessageService {
                     return Collections.emptyList();
                 }
                 directMessageRedisDao.saveMessageIndexes(sessionId, indexes);
-                return indexes.subList(0, Math.min(defaultLimit, indexes.size()));
+                return indexes.subList(0, Math.min(DEFAULT_LIMIT, indexes.size()));
             } else {
                 List<Long> indexes = directMessageRepository.getMessageIdsByCursorId(
-                        sessionId, cursorId, pageable
+                        sessionId, cursorId, PAGEABLE
                 );
                 return (indexes == null) ? Collections.emptyList() : indexes;
             }
@@ -99,7 +87,7 @@ public class ReadDirectMessageService {
             List<DirectMessage> fromDb = directMessageRepository.getDirectMessagesByMessageIdIn(missingIds);
             List<CacheDirectMessage> toCache = new ArrayList<>(fromDb.size());
             for (DirectMessage entity : fromDb) {
-                CacheDirectMessage cacheDm = toCacheDirectMessage(entity);
+                CacheDirectMessage cacheDm = DirectMessageProvider.toCacheDirectMessage(entity);
                 dmPool.put(cacheDm.getMessageId(), cacheDm);
                 toCache.add(cacheDm);
             }
@@ -150,13 +138,10 @@ public class ReadDirectMessageService {
             }
             directMessageResponse.setStatus(directMessage.getStatus());
             directMessageResponse.setContent(directMessage.getContent());
-
             directMessageResponse.setCreateAt(directMessage.getCreateAt());
 
             if (directMessage.getReplyToId() != null && replyMessages.containsKey(directMessage.getReplyToId())) {
                 CacheDirectMessage replyMessage = replyMessages.get(directMessage.getReplyToId());
-
-                // Defense-in-depth read guard: only expose reply metadata when the parent belongs to this sessionId
                 if (sessionId.equals(replyMessage.getSessionId())) {
                     directMessageResponse.setReplyToId(directMessage.getReplyToId().toString());
                     directMessageResponse.setReplyContent(replyMessage.getContent());
@@ -168,19 +153,5 @@ public class ReadDirectMessageService {
             result.add(directMessageResponse);
         }
         return result;
-    }
-
-    private CacheDirectMessage toCacheDirectMessage(DirectMessage entity) {
-        return CacheDirectMessage.builder()
-                .messageId(entity.getMessageId())
-                .content(entity.getContent())
-                .senderId(entity.getSenderId())
-                .status(entity.getStatus())
-                .updatedAt(entity.getUpdatedAt())
-                .createAt(entity.getCreateAt())
-                .sendAt(entity.getSendAt())
-                .replyToId(entity.getReplyToId())
-                .sessionId(entity.getSessionId())
-                .build();
     }
 }

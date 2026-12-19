@@ -109,13 +109,19 @@ class WsTicketControllerTest extends AbstractIntegrationTest {
      * {@code error = "BUSINESS_RULE_VIOLATION"} and {@code message = "User does not exist"}.</p>
      */
     @Test
-    void issueTicket_nonExistentOrNonPositiveUserId_returns400() throws Exception {
-        for (long invalidUserId : new long[]{SeedData.NON_EXISTENT_USER_ID, -42L, 0L}) {
+    void issueTicket_nonExistentOrNonPositiveUserId_returns401() throws Exception {
+        mockMvc.perform(post("/api/v1/ws-ticket")
+                        .header("X-User-Id", SeedData.NON_EXISTENT_USER_ID))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("UNAUTHORIZED"))
+                .andExpect(jsonPath("$.message").value("User does not exist"));
+
+        for (long invalidUserId : new long[]{-42L, 0L}) {
             mockMvc.perform(post("/api/v1/ws-ticket")
                             .header("X-User-Id", invalidUserId))
-                    .andExpect(status().isBadRequest())
-                    .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                    .andExpect(jsonPath("$.message").value("User does not exist"));
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(jsonPath("$.error").value("UNAUTHORIZED"))
+                    .andExpect(jsonPath("$.message").value("User authentication is required"));
         }
     }
 
@@ -242,11 +248,11 @@ class WsTicketControllerTest extends AbstractIntegrationTest {
             ws.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
         }
 
-        // 2) Non-existent user blocked at ticket issuance
+        // 2) Non-existent user blocked at ticket issuance with 401 UNAUTHORIZED
         mockMvc.perform(post("/api/v1/ws-ticket")
                         .header("X-User-Id", SeedData.NON_EXISTENT_USER_ID))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("UNAUTHORIZED"));
 
         // 3) Defense-in-depth: even if a stale/forged Redis ticket exists for a non-existent user, handshake rejects 403
         String forgedTicket = UUID.randomUUID().toString();
@@ -257,5 +263,58 @@ class WsTicketControllerTest extends AbstractIntegrationTest {
         );
         assertThat(expectHandshakeRejectionStatus("ticket=" + forgedTicket + "&destination=USER"))
                 .isEqualTo(403);
+    }
+
+    /**
+     * Verifies a user with a {@code PENDING} membership is strictly rejected with HTTP 403 on WebSocket
+     * handshakes targeting that team, its channels, and its posts until approved.
+     */
+    @Test
+    void wsHandshake_pendingMember_rejectedWith403UntilApproved() throws Exception {
+        // Sarah joins PRIVATE Team 3 -> PENDING
+        MvcResult joinRes = mockMvc.perform(post("/api/v1/teams/{teamId}/memberships/join", SeedData.TEAM_PHOENIX_DESIGN)
+                        .header("X-Idempotency-Key", newIdempotencyKey())
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.status").value("PENDING"))
+                .andReturn();
+        long membershipId = objectMapper.readTree(joinRes.getResponse().getContentAsString())
+                .get("membershipId").asLong();
+
+        Long t3ChannelId = jdbcTemplate.queryForObject(
+                "SELECT channel_id FROM `channel` WHERE team_id = ? AND status != 'DELETED' LIMIT 1",
+                Long.class, SeedData.TEAM_PHOENIX_DESIGN);
+        Long t3PostId = jdbcTemplate.queryForObject(
+                "SELECT post_id FROM `post` WHERE team_id = ? AND status != 'DELETED' LIMIT 1",
+                Long.class, SeedData.TEAM_PHOENIX_DESIGN);
+
+        // PENDING member rejected on TEAM, CHANNEL, and POST WS handshakes
+        assertThat(expectHandshakeRejectionStatus(
+                "ticket=" + issueTicket(SeedData.USER_SARAH_LEADER_T1) + "&destination=TEAM&targetId=" + SeedData.TEAM_PHOENIX_DESIGN))
+                .isEqualTo(403);
+        assertThat(expectHandshakeRejectionStatus(
+                "ticket=" + issueTicket(SeedData.USER_SARAH_LEADER_T1) + "&destination=CHANNEL&targetId=" + t3ChannelId))
+                .isEqualTo(403);
+        assertThat(expectHandshakeRejectionStatus(
+                "ticket=" + issueTicket(SeedData.USER_SARAH_LEADER_T1) + "&destination=POST&targetId=" + t3PostId))
+                .isEqualTo(403);
+
+        // Marcus (Team 3 ADMIN) approves Sarah -> ACTIVE
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(
+                        "/api/v1/teams/{teamId}/memberships/{membershipId}/approve",
+                        SeedData.TEAM_PHOENIX_DESIGN, membershipId)
+                        .header("X-Idempotency-Key", newIdempotencyKey())
+                        .header("X-User-Id", SeedData.USER_MARCUS_ADMIN))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACTIVE"));
+
+        // Now Sarah connects to TEAM 3 cleanly
+        WebSocket ws = connectWebSocket(
+                "ticket=" + issueTicket(SeedData.USER_SARAH_LEADER_T1) + "&destination=TEAM&targetId=" + SeedData.TEAM_PHOENIX_DESIGN);
+        try {
+            assertThat(ws.isOutputClosed()).isFalse();
+        } finally {
+            ws.sendClose(WebSocket.NORMAL_CLOSURE, "done").join();
+        }
     }
 }

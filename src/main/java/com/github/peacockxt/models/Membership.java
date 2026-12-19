@@ -1,6 +1,7 @@
 package com.github.peacockxt.models;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.github.peacockxt.models.constant.MembershipStatus;
 import jakarta.persistence.*;
 import lombok.*;
 
@@ -20,6 +21,10 @@ import java.time.LocalDateTime;
                 @Index(
                         name = "idx_membership_team_user",
                         columnList = "team_id,user_id"
+                ),
+                @Index(
+                        name = "idx_membership_team_status",
+                        columnList = "team_id,status"
                 )
         }
 )
@@ -27,8 +32,6 @@ import java.time.LocalDateTime;
 @Builder
 @AllArgsConstructor
 @NoArgsConstructor
-@Setter
-@Getter
 public class Membership implements Serializable {
 
     @Id
@@ -54,9 +57,13 @@ public class Membership implements Serializable {
     @Column(nullable = false)
     private String role;
 
+    @Builder.Default
+    @Column(name = "status", nullable = false, length = 32)
+    private String status = MembershipStatus.ACTIVE.getValue();
+
     @Column(name = "joined_at")
     private LocalDateTime joinedAt;
+
+    @Column(name = "updated_at")
+    private LocalDateTime updatedAt;
 }
-
-
-

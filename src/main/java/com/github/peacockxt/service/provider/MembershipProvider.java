@@ -3,103 +3,77 @@ package com.github.peacockxt.service.provider;
 import com.github.peacockxt.infrastructure.cache.MembershipRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
 import com.github.peacockxt.models.Membership;
-import com.github.peacockxt.models.customexception.DatabaseException;
 import com.github.peacockxt.repository.implementation.MembershipRepository;
-import jakarta.transaction.Transactional;
-import lombok.AllArgsConstructor;
-import lombok.extern.slf4j.Slf4j;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Set;
+import java.util.*;
 
 @Service
-@Slf4j
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class MembershipProvider {
 
     private final MembershipRepository membershipRepository;
     private final MembershipRedisDao membershipRedisDao;
 
-    public boolean hasMembership(Long membershipId) {
-        return getMembership(membershipId) != null;
+    public Optional<CacheMembership> findById(Long membershipId) {
+        if (membershipId == null) {
+            return Optional.empty();
+        }
+        Membership membership = membershipRepository.getMembershipByMembershipId(membershipId);
+        if (membership == null) {
+            return Optional.empty();
+        }
+        CacheMembership cacheMembership = toCacheMembership(membership);
+        membershipRedisDao.saveMembershipByUserAndTeam(cacheMembership);
+        return Optional.of(cacheMembership);
     }
 
-    public CacheMembership getMembership(Long membershipId) {
-        if (membershipId == null) return null;
-        CacheMembership cached = membershipRedisDao.getMembership(membershipId);
-        if (cached != null) return cached;
-        try {
-            Membership membership = membershipRepository.getMembershipByMembershipId(membershipId);
-            if (membership == null) {
-                return null;
-            }
-            CacheMembership cacheMembership = toCacheMembership(membership);
-            membershipRedisDao.saveMembershipInfo(cacheMembership);
-            return cacheMembership;
-        } catch (Exception e) {
-            log.error("Failed to get membership from database for ID: {}", membershipId, e);
-            throw new DatabaseException("Error querying Membership from DB", e);
+    public Optional<CacheMembership> findByUserAndTeam(Long userId, Long teamId) {
+        if (userId == null || teamId == null) {
+            return Optional.empty();
         }
+        CacheMembership cached = membershipRedisDao.getMembershipByUserAndTeam(userId, teamId);
+        if (cached != null) {
+            return Optional.of(cached);
+        }
+
+        Membership membership = membershipRepository.findByUserIdAndTeamId(userId, teamId).orElse(null);
+        if (membership == null) {
+            return Optional.empty();
+        }
+
+        CacheMembership cacheMembership = toCacheMembership(membership);
+        membershipRedisDao.saveMembershipByUserAndTeam(cacheMembership);
+        return Optional.of(cacheMembership);
     }
 
-    public CacheMembership getMembershipByUserAndTeam(Long userId, Long teamId) {
-        if (userId == null || teamId == null) return null;
-        try {
-            Membership membership = membershipRepository.findByUserIdAndTeamId(userId, teamId).orElse(null);
-            if (membership == null) {
-                return null;
-            }
-            CacheMembership cacheMembership = toCacheMembership(membership);
-            membershipRedisDao.saveMembershipInfo(cacheMembership);
-            return cacheMembership;
-        } catch (Exception e) {
-            log.error("Failed to get membership by userId={} and teamId={}", userId, teamId, e);
-            throw new DatabaseException("Error querying Membership from DB", e);
+    public Set<Long> getActiveTeamIdsOfUser(Long userId) {
+        if (userId == null) {
+            return Collections.emptySet();
         }
-    }
-
-    @Transactional
-    public void deleteBulkMembership(List<Long> membershipIds, Long teamId) {
-        if (membershipIds == null || membershipIds.isEmpty()) return;
-        List<Membership> memberships = membershipRepository.getMembershipByMembershipIdIn(membershipIds);
-        membershipRepository.deleteMembershipsByMembershipIdIn(membershipIds);
-        List<CacheMembership> cacheMemberships = new ArrayList<>(memberships.size());
-        for (Membership m : memberships) {
-            cacheMemberships.add(toCacheMembership(m));
+        Set<Long> cachedIds = membershipRedisDao.getAllTeamIdsOfUser(userId);
+        if (cachedIds != null && !cachedIds.isEmpty()) {
+            return cachedIds;
         }
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                membershipRedisDao.removeMembershipInfoBatch(membershipIds);
-                membershipRedisDao.removeMembershipIdInManyMembersInTeam(cacheMemberships);
-                membershipRedisDao.deleteMembershipIndexTeamKey(teamId);
-            }
-        });
-    }
-
-    public List<Long> getMembershipIdsFromTeam(Long teamId) {
-        if (teamId == null) return List.of();
-        Set<Long> teamMembershipIdsInCache = membershipRedisDao.getAllMembershipIdsInTeam(teamId);
-        if (teamMembershipIdsInCache != null && !teamMembershipIdsInCache.isEmpty()) {
-            return new ArrayList<>(teamMembershipIdsInCache);
-        }
-        List<Long> dbIds = membershipRepository.findMembershipIdsByTeamId(teamId);
+        List<Long> dbIds = membershipRepository.findActiveTeamIdsByUserId(userId);
         if (dbIds != null && !dbIds.isEmpty()) {
-            membershipRedisDao.saveAllMembershipIdsToTeam(dbIds, teamId);
+            membershipRedisDao.saveAllTeamIdsToUser(dbIds, userId);
+            return new HashSet<>(dbIds);
         }
-        return dbIds;
+        return Collections.emptySet();
     }
 
-    private CacheMembership toCacheMembership(Membership membership) {
+    public static CacheMembership toCacheMembership(Membership membership) {
+        if (membership == null) {
+            return null;
+        }
         return CacheMembership.builder()
                 .membershipId(membership.getMembershipId())
                 .userId(membership.getUserId())
                 .teamId(membership.getTeamId())
                 .role(membership.getRole())
+                .status(membership.getStatus())
                 .joinedAt(membership.getJoinedAt())
                 .build();
     }

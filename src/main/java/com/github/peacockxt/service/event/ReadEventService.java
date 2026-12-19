@@ -3,14 +3,11 @@ package com.github.peacockxt.service.event;
 import com.github.peacockxt.dto.response.EventResponse;
 import com.github.peacockxt.infrastructure.cache.EventRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheEvent;
-import com.github.peacockxt.infrastructure.cache.models.CacheMembership;
-import com.github.peacockxt.infrastructure.cache.models.CacheTeam;
 import com.github.peacockxt.models.Event;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.EventRepository;
-import com.github.peacockxt.service.provider.MembershipProvider;
-import com.github.peacockxt.service.provider.TeamProvider;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -20,21 +17,20 @@ import java.util.*;
 
 @Service
 @Slf4j
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class ReadEventService {
 
     private final EventRepository eventRepository;
     private final EventRedisDao eventRedisDao;
-    private final TeamProvider teamProvider;
-    private final MembershipProvider membershipProvider;
+    private final AccessGuard accessGuard;
 
     private static final int PAGE_SIZE = 20;
     private static final PageRequest PAGE_REQUEST = PageRequest.of(0, PAGE_SIZE);
     private static final int DEFAULT_LIMIT = 500;
-    private static final String DELETED_STATUS = "DELETED";
 
-    public List<EventResponse> readEvent(Long teamId, Long cursorId, Long userId, Long membershipId) {
-        validateReadAccess(teamId, userId, membershipId);
+    public List<EventResponse> readEvent(Long teamId, Long cursorId, Long userId) {
+        accessGuard.requireTeamMember(userId, teamId);
+
         List<Long> indexes = getEventIds(teamId, cursorId);
         if (indexes.isEmpty()) {
             return Collections.emptyList();
@@ -44,39 +40,13 @@ public class ReadEventService {
 
         List<EventResponse> responses = new ArrayList<>(result.size());
         for (CacheEvent event : result) {
-            if (event == null || DELETED_STATUS.equals(event.getStatus())) {
+            if (event == null || EntityStatus.DELETED.matches(event.getStatus())) {
                 continue;
             }
             responses.add(mapToResponse(event));
         }
 
         return responses;
-    }
-
-    /**
-     * Self-contained access guard for reading team events.
-     */
-    private void validateReadAccess(Long teamId, Long userId, Long membershipId) {
-        // Fetch CacheTeam directly (instead of hasTeam) so soft-deleted teams are also rejected
-        CacheTeam team = teamProvider.getTeam(teamId);
-        if (team == null || DELETED_STATUS.equals(team.getStatus())) {
-            throw new BusinessLogicException("Team does not exist");
-        }
-
-        // Require authenticated caller belonging to this team
-        if (userId == null || membershipId == null) {
-            throw new BusinessLogicException("Missing authentication headers");
-        }
-        CacheMembership membership = membershipProvider.getMembership(membershipId);
-        if (membership == null) {
-            throw new BusinessLogicException("Membership does not exist");
-        }
-        if (!userId.equals(membership.getUserId())) {
-            throw new BusinessLogicException("User ID does not match membership");
-        }
-        if (!teamId.equals(membership.getTeamId())) {
-            throw new BusinessLogicException("User does not belong to this team");
-        }
     }
 
     private List<CacheEvent> getEvents(Long teamId, List<Long> eventIds) {
@@ -117,7 +87,7 @@ public class ReadEventService {
         List<CacheEvent> result = new ArrayList<>(eventIds.size());
         for (Long id : eventIds) {
             CacheEvent event = eventPool.get(id);
-            if (event != null && !DELETED_STATUS.equals(event.getStatus())) {
+            if (event != null && !EntityStatus.DELETED.matches(event.getStatus())) {
                 result.add(event);
             }
         }

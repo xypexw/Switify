@@ -18,11 +18,12 @@ PeacockXTR is structured as a **layered modular monolith** under `src/main/java/
 
 ```mermaid
 flowchart TD
-    GW["API Gateway / BFF (APISIX)"] -->|"X-User-Id, X-Membership-Id, X-Team-Id, X-Idempotency-Key, X-Trace-Id"| FILTERS["HTTP Filters & Interceptors (MDCLogFilter -> IdempotencyInterceptor)"]
-    FILTERS --> CTRL["controller/* (Thin HTTP Boundary)"]
+    GW["API Gateway / BFF (APISIX)"] -->|"X-User-Id, X-Team-Id (optional), X-Idempotency-Key, X-Trace-Id"| FILTERS["HTTP Filters & Interceptors (MDCLogFilter -> IdempotencyInterceptor)"]
+    FILTERS --> CTRL["controller/* (Thin HTTP Boundary + @Valid Bean Validation)"]
     CTRL --> SVC["service/<domain>/* (Create / Read / Update / Delete Use-Case Services)"]
-    SVC --> POL["policy/* & service/provider/TeamPermission (Authorization & Domain Rules)"]
-    SVC --> PROV["service/provider/* (Cross-Domain Cached Lookup Providers)"]
+    SVC --> GUARD_AUTH["security/guard/AccessGuard (Centralized Auth, RBAC & Lifecycle Guard)"]
+    GUARD_AUTH --> PROV["service/provider/* (Pure Read-Through Cached Data Providers)"]
+    SVC --> PROV
     SVC --> REPO["repository/implementation/* (MySQL via Spring Data JPA)"]
     SVC --> CDAO["infrastructure/cache/*RedisDao (Cache* POJO + ZSET/SET/HASH)"]
     SVC --> DISP["infrastructure/messagequeue/LocalEventDispatcher"]
@@ -39,16 +40,18 @@ flowchart TD
 
 | Package | Responsibility | Strict Rules |
 | :--- | :--- | :--- |
-| `controller/` | HTTP routing, header/param binding, HTTP status mapping, `@Idempotent` annotation | **No business logic, no direct Repository or Redis DAO access.** |
+| `controller/` | HTTP routing, header/param binding, `@Valid` DTO validation, HTTP status mapping, `@Idempotent` annotation | **No business logic, no direct Repository or Redis DAO access** (except Storage controllers issuing upload tickets). |
 | `filter/rest/` | `MDCLogFilter` (`@Order(1)`) and `IdempotencyInterceptor` (`/api/**`) | Applied transparently across REST endpoints. |
-| `service/<domain>/` | Single-responsibility use-case classes (`Create*`, `Read*`, `Update*`/`Edit*`, `Delete*`) | Owns `@Transactional` boundaries, MySQL writes, `afterCommit()` cache updates/invalidations, and `LocalEventDispatcher` calls. |
-| `service/provider/` | Read-through cached single-entity lookup helpers (`UserProvider`, `TeamProvider`, `MembershipProvider`, `ChannelProvider`, `PostProvider`, `PrivateSessionProvider`, `TeamPermission`, etc.) | Returns flat `Cache*` POJOs (never raw JPA entities with open lazy proxies). |
-| `policy/` | Reusable validation & authorization rules (`MessagePolicy`, `CommentPolicy`) *(Team, Channel, Post, Event, and DM services use self-contained service guards)* | Throws `BusinessLogicException` (mapped to HTTP 400 by `GlobalExceptionHandler`). |
+| `security/guard/` | `AccessGuard` — single centralized authorization, RBAC, and entity/membership lifecycle choke point (Guard-that-Returns pattern) | Shared by all REST services, Storage controllers, and `WebSocketSecurityService`. Resolves authoritative membership from `(X-User-Id, teamId)` and strictly rejects `PENDING`/`DELETED` memberships (`403`). |
+| `exception/` | `AppException` and `ErrorCode` (`VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `PAYLOAD_TOO_LARGE`, `INTERNAL_ERROR`) | Single application exception hierarchy mapped centrally by `GlobalExceptionHandler`. |
+| `service/<domain>/` | Single-responsibility use-case classes (`Create*`, `Read*`, `Update*`/`Edit*`, `Delete*`) | Owns `@Transactional` boundaries, domain invariants (Locality of Behavior), MySQL writes, `afterCommit()` cache updates/invalidations, and `LocalEventDispatcher` calls. |
+| `service/provider/` | Pure read-through cached data providers (`UserProvider`, `TeamProvider`, `MembershipProvider`, `ChannelProvider`, `PostProvider`, `MessageProvider`, `CommentProvider`, `DirectMessageProvider`, `PrivateSessionProvider`) | **Strictly read-only:** returns `Optional<Cache*>` via `findById(...)` (and `findByUserAndTeam` on `MembershipProvider`) plus static `toCache*` mappers. **Zero** business validation, `has*()` helpers, writes/deletes, or `DatabaseException` catch/log wrappers. |
+| `models/constant/` | Domain constants & enums (`EntityStatus`, `MembershipStatus`, `TeamRole`, `TeamType`, `UserStatus`) | Canonical status/role/type parsing and helper predicates. |
 | `repository/implementation/` | Spring Data JPA repositories operating on `models/*` | Handles all MySQL persistence and cursor-based index queries (`id < :cursorId ORDER BY id DESC`). |
 | `models/` | JPA `@Entity` classes mapped to MySQL tables | **Never serialized directly into Redis.** |
-| `infrastructure/cache/models/` | 11 flat 1:1 `Cache*` POJOs mirroring DB columns | **Sole data contract** stored in typed `RedisTemplate<String, Cache*>` beans. |
+| `infrastructure/cache/models/` | 11 flat 1:1 `Cache*` POJOs mirroring DB columns (`CacheUser` omits password hashes) | **Sole data contract** stored in typed `RedisTemplate<String, Cache*>` beans. |
 | `infrastructure/cache/` | 10 `*RedisDao` classes + `RedisBatch` + `RedisOperationGuard` | Zero imports from `com.github.peacockxt.models`. All ZSET indexes use `StringRedisTemplate` + 19-digit zero-padded IDs + `score = 0.0`. |
-| `infrastructure/constants/` | `RedisKey` (canonical key patterns, data types, base TTLs) and `WebsocketDestination` | Single source of truth for Redis keyspace and RabbitMQ/STOMP routing patterns. |
+| `infrastructure/constants/` | `RedisKey` (canonical key patterns, data types, base TTLs), `RealtimeEvent`, and `WebsocketDestination` | Single source of truth for Redis keyspace and RabbitMQ/STOMP routing patterns. |
 | `infrastructure/messagequeue/` | `LocalEventDispatcher`, `DirectMessageListener`, `DynamicBindingInstaller` | Bridges transactional writes to RabbitMQ and fans out to WebSocket nodes. |
 
 > **Storage Integration:** Object storage (`configuration/MinioConfig`, `infrastructure/storage/*`, `dto/response/UploadPolicyResponse`, `controller/PublicStorageController`, `controller/PrivateStorageController`, `controller/MinioWebhookController`, `service/storage/MinioWebhookService`) operates via standard S3 `PostPolicy` uploads (`{ uploadUrl, fields }`) and idempotent authenticated webhooks as specified in [ADR-007](./adr/ADR-007-zero-trust-minio-upload-and-apisix-storage-proxy.md) and [modules/Storage](./modules/Storage/README.md).
@@ -57,22 +60,27 @@ flowchart TD
 
 ## 3. Global Error Handling Contract
 
-Managed centrally by `controller/GlobalExceptionHandler.java` (`@RestControllerAdvice`):
+Managed centrally by `controller/GlobalExceptionHandler.java` (`@RestControllerAdvice`). Every JSON error returns `ErrorResponse` (`{ "error": "<ErrorCode>", "message": "<reason>", "traceId": "<MDC traceId>" }`, omitting `traceId` when null):
 
-| Exception | HTTP Status | Error Code | Typical Source |
+| Exception / ErrorCode | HTTP Status | Error Code | Typical Source |
 | :--- | :--- | :--- | :--- |
-| `BusinessLogicException` | `400 Bad Request` | `BUSINESS_RULE_VIOLATION` | Policy/service validation failures (not found, unauthorized role, team mismatch, deleted parent) |
-| `DataAccessException` | `500 Internal Server Error` | `INTERNAL_SERVER_ERROR` | MySQL / JPA infrastructure failures |
-| `ResponseStatusException` | Status from exception (`401`, `403`, etc.) | Spring default | `UserLoginService` authentication & refresh token validation |
+| `AppException.badRequest` / `@Valid` (`MethodArgumentNotValidException`, `ConstraintViolationException`, binding/missing param/header) | `400 Bad Request` | `VALIDATION_ERROR` | Blank fields, invalid `TeamType`/`TeamRole`, inverted event time, batch limit `> 100`, path traversal, blocked MIME |
+| `AppException.unauthorized` | `401 Unauthorized` | `UNAUTHORIZED` | Missing/invalid/non-existent caller `X-User-Id`, invalid login credentials |
+| `AppException.forbidden` | `403 Forbidden` | `FORBIDDEN` | Non-member, `PENDING` or `DELETED` membership, `READER` write attempt, non-creator/non-admin edit/delete, non-participant DM, modifying/removing `OWNER`, blocked user account, invalid refresh token |
+| `AppException.notFound` | `404 Not Found` | `NOT_FOUND` | Missing entity, soft-deleted parent team/channel/post/session, cross-team/cross-channel/cross-post/cross-session target or reply target |
+| `AppException.conflict` / `DataIntegrityViolationException` | `409 Conflict` | `CONFLICT` | Double delete, editing/replying to `DELETED` entity, duplicate membership/pending/emoji/session, approving non-`PENDING`, last `OWNER` leaving, unique constraint conflict |
+| `AppException.payloadTooLarge` | `413 Payload Too Large` | `PAYLOAD_TOO_LARGE` | Private storage `batch-download-urls` exceeding 100 unique objects |
+| `DataAccessException` / Fallback `Exception` | `500 Internal Server Error` | `INTERNAL_ERROR` | MySQL / JPA or unexpected runtime failures (logged once at `ERROR` level with stack trace) |
 | Idempotency conflicts | `400` / `409` / cached status | Plain response body | `IdempotencyInterceptor` (`X-Idempotency-Key` / `X-User-Id` enforcement) |
 
 ---
 
 ## 4. Global Engineering Invariants (Do Not Break)
 
-1. **No JPA Entities in Redis:** Every `*RedisDao` must accept and return `Cache*` POJOs from `infrastructure/cache/models/`. Never re-enable `Hibernate6Module` on `RedisConfig`.
+1. **No JPA Entities in Redis:** Every `*RedisDao` must accept and return `Cache*` POJOs from `infrastructure/cache/models/`. Never re-enable `Hibernate6Module` on `RedisConfig`. Never cache password hashes in `CacheUser`.
 2. **No `double` Scores for Snowflake IDs:** All 7 ZSET index DAOs must store `String.format("%019d", id)` with `score = 0.0` in `StringRedisTemplate` and paginate via `ZREVRANGE` / `ZREVRANGEBYLEX`.
 3. **Always Guard Cache Side Effects After DB Commit:** Both Redis mutations and RabbitMQ event publications inside `@Transactional` methods must execute inside `TransactionSynchronization.afterCommit()`.
 4. **Never Queue Cache Writes to `RedisRetryManager`:** Only cache **invalidations** (`safeInvalidate`) are retried asynchronously via `RedisRetryManager` to prevent stale write resurrection.
 5. **Every Redis Key Has a Jittered TTL:** All cached values/indexes apply base TTL from `RedisKey` plus random jitter (`0..1799s`) to prevent cache stampedes and unbounded memory leaks.
 6. **Server-Pub Only for Realtime Events:** Clients never publish directly to STOMP topics to mutate state. All state mutations enter via REST -> MySQL commit -> `LocalEventDispatcher` -> RabbitMQ -> WebSocket fan-out.
+7. **Single Authorization Choke Point (`AccessGuard`) & Pure Data Providers:** All team, channel, post, private-session, and caller checks must route through `AccessGuard` (never trust client-supplied `X-Membership-Id` or `X-User-Role`). Keep `*Provider` classes pure read-through caches returning `Optional<Cache*>`.

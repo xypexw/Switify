@@ -73,18 +73,25 @@ class ChannelControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} ({@code "You are not allowed to read this channel"}).</p>
      */
     @Test
-    void getChannels_mismatchedTeamOrUserMembership_returns400() throws Exception {
-        mockMvc.perform(get("/api/v1/teams/{teamId}/channels", SeedData.TEAM_PHOENIX_DEV)
-                        .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
-                        .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM2_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("You are not allowed to read this channel"));
-
-        mockMvc.perform(get("/api/v1/teams/{teamId}/channels", SeedData.TEAM_PHOENIX_DEV)
+    void getChannels_nonMemberOrPendingMember_returns403() throws Exception {
+        // 1) Non-member (Sarah, Team 1 only) attempting to read Team 2 channels
+        mockMvc.perform(get("/api/v1/teams/{teamId}/channels", SeedData.TEAM_PHOENIX_SALES)
                         .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1)
-                        .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM1_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("You are not allowed to read this channel"));
+                        .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM2_ADMIN))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
+
+        // 2) PENDING member (Sarah joins PRIVATE Team 3) attempting to read Team 3 channels
+        mockMvc.perform(post("/api/v1/teams/{teamId}/memberships/join", SeedData.TEAM_PHOENIX_DESIGN)
+                        .header("X-Idempotency-Key", newIdempotencyKey())
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1))
+                .andExpect(status().isCreated());
+
+        mockMvc.perform(get("/api/v1/teams/{teamId}/channels", SeedData.TEAM_PHOENIX_DESIGN)
+                        .header("X-User-Id", SeedData.USER_SARAH_LEADER_T1))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("Your membership is pending approval"));
     }
 
     /**
@@ -159,7 +166,7 @@ class ChannelControllerTest extends AbstractIntegrationTest {
      * and {@code message = "Doesn't have permission to create channel"}; no channel row is persisted in MySQL.</p>
      */
     @Test
-    void createChannel_readerRole_returns400AndDoesNotPersist() throws Exception {
+    void createChannel_readerRole_returns403AndDoesNotPersist() throws Exception {
         mockMvc.perform(post("/api/v1/teams/{teamId}/channels", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MAYA_READER)
@@ -169,9 +176,9 @@ class ChannelControllerTest extends AbstractIntegrationTest {
                                 "name", "reader-created-channel",
                                 "description", "Should be forbidden"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                .andExpect(jsonPath("$.message").value("Doesn't have permission to create channel"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("Readers do not have write permission"));
 
         Integer count = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM `channel` WHERE name = 'reader-created-channel'", Integer.class);
@@ -224,7 +231,7 @@ class ChannelControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} ({@code "Doesn't have permission to update channel"}).</p>
      */
     @Test
-    void updateChannel_byNonCreatorMemberOrReader_returns400() throws Exception {
+    void updateChannel_byNonCreatorMemberOrReader_returns403() throws Exception {
         String body = objectMapper.writeValueAsString(Map.of("name", "hijack", "description", "no"));
 
         mockMvc.perform(put("/api/v1/teams/{teamId}/channels/{channelId}",
@@ -234,8 +241,9 @@ class ChannelControllerTest extends AbstractIntegrationTest {
                         .header("X-Membership-Id", SeedData.MBS_JAMES_TEAM1_MEMBER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("Doesn't have permission to update channel"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("Only channel creator or team admin can update this channel"));
 
         mockMvc.perform(put("/api/v1/teams/{teamId}/channels/{channelId}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.CHANNEL_T1_GENERAL)
@@ -244,21 +252,13 @@ class ChannelControllerTest extends AbstractIntegrationTest {
                         .header("X-Membership-Id", SeedData.MBS_MAYA_TEAM1_READER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value("Doesn't have permission to update channel"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("Readers do not have write permission"));
     }
 
-    /**
-     * Verifies cross-team IDOR in {@code UpdateChannelService} is blocked:
-     * a Team 1 ADMIN cannot modify a channel belonging to Team 2 via Team 1's URL.
-     *
-     * <p><b>Request / Input:</b> {@code PUT /api/v1/teams/7650000000001/channels/7650002000008}
-     * (channel belongs to Team 2) using Marcus's Team 1 ADMIN membership.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
-     * and {@code message = "Channel does not belong to this team"}; Team 2's channel name remains unchanged in DB.</p>
-     */
     @Test
-    void updateChannel_crossTeamAdminIdor_returns400AndLeavesForeignChannelUnchanged() throws Exception {
+    void updateChannel_crossTeamAdminIdor_returns404AndLeavesForeignChannelUnchanged() throws Exception {
         String originalName = jdbcTemplate.queryForObject(
                 "SELECT name FROM `channel` WHERE channel_id = ?", String.class, SeedData.CHANNEL_T2_SALES_FLOOR);
 
@@ -272,25 +272,17 @@ class ChannelControllerTest extends AbstractIntegrationTest {
                                 "name", "cross-team-pwned",
                                 "description", "Overwritten from Team 1 URL"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                .andExpect(jsonPath("$.message").value("Channel does not belong to this team"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Channel not found in this team"));
 
         String dbName = jdbcTemplate.queryForObject(
                 "SELECT name FROM `channel` WHERE channel_id = ?", String.class, SeedData.CHANNEL_T2_SALES_FLOOR);
         assertThat(dbName).isEqualTo(originalName);
     }
 
-    /**
-     * Verifies {@code PUT} on a soft-deleted channel is rejected with HTTP 400 and does not resurrect it.
-     *
-     * <p><b>Request / Input:</b> {@code PUT /api/v1/teams/7650000000001/channels/7650002000056}
-     * (soft-deleted channel) by Marcus (ADMIN).</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
-     * and {@code message = "Cannot update a deleted channel"}; DB {@code status} remains {@code DELETED}.</p>
-     */
     @Test
-    void updateChannel_deletedChannel_returns400AndRemainsDeleted() throws Exception {
+    void updateChannel_deletedChannel_returns409AndRemainsDeleted() throws Exception {
         mockMvc.perform(put("/api/v1/teams/{teamId}/channels/{channelId}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.CHANNEL_T1_DELETED)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -301,8 +293,8 @@ class ChannelControllerTest extends AbstractIntegrationTest {
                                 "name", "revived-legacy",
                                 "description", "Back from dead"
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONFLICT"))
                 .andExpect(jsonPath("$.message").value("Cannot update a deleted channel"));
 
         String dbStatus = jdbcTemplate.queryForObject(
@@ -356,7 +348,7 @@ class ChannelControllerTest extends AbstractIntegrationTest {
      * and present in Team 2's Redis {@code TEAM_CHANNELS} ZSET.</p>
      */
     @Test
-    void deleteChannel_crossTeamAdminIdor_returns400AndPreservesForeignChannelAndZset() throws Exception {
+    void deleteChannel_crossTeamAdminIdor_returns404AndPreservesForeignChannelAndZset() throws Exception {
         mockMvc.perform(get("/api/v1/teams/{teamId}/channels", SeedData.TEAM_PHOENIX_SALES)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM2_ADMIN))
@@ -367,9 +359,9 @@ class ChannelControllerTest extends AbstractIntegrationTest {
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM1_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                .andExpect(jsonPath("$.message").value("Channel does not belong to this team"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
+                .andExpect(jsonPath("$.message").value("Channel not found in this team"));
 
         String dbStatus = jdbcTemplate.queryForObject(
                 "SELECT status FROM `channel` WHERE channel_id = ?", String.class, SeedData.CHANNEL_T2_SALES_FLOOR);
@@ -379,23 +371,15 @@ class ChannelControllerTest extends AbstractIntegrationTest {
                 String.format("%019d", SeedData.CHANNEL_T2_SALES_FLOOR))).isNotNull();
     }
 
-    /**
-     * Verifies READER is rejected when attempting to delete a channel with the corrected delete error message.
-     *
-     * <p><b>Request / Input:</b> {@code DELETE /api/v1/teams/7650000000001/channels/7650002000001}
-     * with Maya ({@code READER}).</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}
-     * and {@code message = "Doesn't have permission to delete channel"}.</p>
-     */
     @Test
-    void deleteChannel_byReader_returns400() throws Exception {
+    void deleteChannel_byReader_returns403() throws Exception {
         mockMvc.perform(delete("/api/v1/teams/{teamId}/channels/{channelId}",
                         SeedData.TEAM_PHOENIX_DEV, SeedData.CHANNEL_T1_GENERAL)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_MAYA_READER)
                         .header("X-Membership-Id", SeedData.MBS_MAYA_TEAM1_READER))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
-                .andExpect(jsonPath("$.message").value("Doesn't have permission to delete channel"));
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"))
+                .andExpect(jsonPath("$.message").value("Readers do not have write permission"));
     }
 }

@@ -8,6 +8,7 @@ import com.github.peacockxt.service.directmessage.CreateDirectMessageService;
 import com.github.peacockxt.service.directmessage.DeleteDirectMessageService;
 import com.github.peacockxt.service.directmessage.ReadDirectMessageService;
 import com.github.peacockxt.service.directmessage.UpdateDirectMessageService;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -49,7 +50,7 @@ public class DirectMessageController {
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
             @PathVariable Long sessionId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestBody CreateDirectMessageRequest request
+            @Valid @RequestBody CreateDirectMessageRequest request
     ) {
         createDirectMessageService.createDirectMessage(
                 userId,
@@ -69,7 +70,7 @@ public class DirectMessageController {
             @PathVariable Long sessionId,
             @PathVariable Long messageId,
             @RequestHeader("X-User-Id") Long userId,
-            @RequestBody UpdateDirectMessageRequest request
+            @Valid @RequestBody UpdateDirectMessageRequest request
     ) {
         updateDirectMessageService.updatedDirectMessage(
                 messageId,

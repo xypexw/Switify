@@ -10,7 +10,8 @@
 | :--- | :--- | :--- |
 | Controller | `controller/ChannelController.java` | `/api/v1/teams/{teamId}/channels` endpoints |
 | Services | `service/channel/CreateChannelService.java`, `ReadChannelService.java`, `UpdateChannelService.java`, `DeleteChannelService.java` | Use-case flows |
-| Provider | `service/provider/ChannelProvider.java` | Read-through `getChannel(channelId)` and `hasChannel(channelId)` |
+| Access Guard | `security/guard/AccessGuard.java` | `requireTeamMember`, `requireTeamWriter` (strictly enforces active team & `ACTIVE` membership) |
+| Pure Provider | `service/provider/ChannelProvider.java` | Read-only cached `findById(channelId)` and `toCacheChannel` mapper |
 | Cache DAO | `infrastructure/cache/TeamChannelRedisDao.java`, `MessageRedisDao.java` | `TEAM_CHANNELS` ZSET, `CHANNEL_INFO`, and child `CHANNEL_MSG_INDEX` deletion |
 | Cache Model | `infrastructure/cache/models/CacheChannel.java` | 1:1 flat mirror of `channel` table |
 | Repository | `repository/implementation/ChannelRepository.java` | `getChannelByChannelId`, `getIndexByChannelIdAndCursorId`, `getChannelsByChannelIdIn` |
@@ -24,10 +25,10 @@ Base path: `/api/v1/teams/{teamId}/channels`
 
 | Method | Path | `@Idempotent` | Required Headers | Request / Query | Response |
 | :--- | :--- | :---: | :--- | :--- | :--- |
-| `GET` | `/api/v1/teams/{teamId}/channels` | No | `X-User-Id`, `X-Membership-Id` | `?cursorId={snowflakeId}` (optional) | `200 OK` -> `List<ChannelResponse>` (page size `40`) |
-| `POST` | `/api/v1/teams/{teamId}/channels` | **Yes** | `X-Idempotency-Key`, `X-User-Id`, `X-Membership-Id` | `CreateChannelRequest(name, description)` | `201 Created` |
-| `PUT` | `/api/v1/teams/{teamId}/channels/{channelId}` | **Yes** | `X-Idempotency-Key`, `X-User-Id`, `X-Membership-Id` | `UpdateChannelRequest(name, description)` | `200 OK` |
-| `DELETE` | `/api/v1/teams/{teamId}/channels/{channelId}` | **Yes** | `X-Idempotency-Key`, `X-User-Id`, `X-Membership-Id` | — | `204 No Content` |
+| `GET` | `/api/v1/teams/{teamId}/channels` | No | `X-User-Id` *(optional `X-Membership-Id` ignored)* | `?cursorId={snowflakeId}` (optional) | `200 OK` -> `List<ChannelResponse>` (page size `40`) |
+| `POST` | `/api/v1/teams/{teamId}/channels` | **Yes** | `X-Idempotency-Key`, `X-User-Id` *(optional `X-Membership-Id` ignored)* | `CreateChannelRequest(name, description)` | `201 Created` |
+| `PUT` | `/api/v1/teams/{teamId}/channels/{channelId}` | **Yes** | `X-Idempotency-Key`, `X-User-Id` *(optional `X-Membership-Id` ignored)* | `UpdateChannelRequest(name, description)` | `200 OK` |
+| `DELETE` | `/api/v1/teams/{teamId}/channels/{channelId}` | **Yes** | `X-Idempotency-Key`, `X-User-Id` *(optional `X-Membership-Id` ignored)* | — | `204 No Content` |
 
 ---
 
@@ -42,12 +43,12 @@ Base path: `/api/v1/teams/{teamId}/channels`
 
 ## 4. Authorization Rules
 
-*(Authorization checks live inline in each Channel service.)*
+*(Team access and `READER` checks delegate to `AccessGuard`; channel-level invariants live locally in each service.)*
 
-- **Read (`ReadChannelService`):** Team exists and `status != "DELETED"` (`TeamProvider`), membership exists (`MembershipProvider`), `membership.teamId == teamId`, `membership.userId == userId`.
-- **Create (`CreateChannelService`):** Membership exists, `membership.userId == userId`, `membership.teamId == teamId`, and role `!= "READER"`.
-- **Update (`UpdateChannelService`):** Membership exists, `membership.userId == userId`, `membership.teamId == teamId`, channel exists, `teamId.equals(channel.getTeamId())` (cross-team IDOR guard), `channel.status != "DELETED"` (prevents tombstone resurrection), role `!= "READER"`, and caller is `channel.createBy == userId`, `"OWNER"`, or `"ADMIN"`.
-- **Delete (`DeleteChannelService`):** Membership exists, `membership.userId == userId`, `membership.teamId == teamId`, channel exists, `teamId.equals(channel.getTeamId())` (cross-team IDOR & Redis ZSET sync guard), `channel.status != "DELETED"` (prevents duplicate `DELETE_CHANNEL` broadcasts), role `!= "READER"`, and caller is `channel.createBy == userId`, `"OWNER"`, or `"ADMIN"`.
+- **Read (`ReadChannelService`):** `accessGuard.requireTeamMember(userId, teamId)` (`404` if team missing/deleted; `403` for non-member, `PENDING`, or `DELETED` membership).
+- **Create (`CreateChannelService`):** `@Valid` rejects blank `name` (`400 VALIDATION_ERROR`); `accessGuard.requireTeamWriter(userId, teamId)` (`403` for `READER`, `PENDING`, `DELETED`, or non-member).
+- **Update (`UpdateChannelService`):** `@Valid` rejects blank `name` (`400`); `accessGuard.requireTeamWriter(userId, teamId)` (`403`); verifies channel exists & belongs to `teamId` (`404 NOT_FOUND`), `channel.status != "DELETED"` (`409 CONFLICT`), and caller is `channel.createBy == userId` or `TeamRole.isTeamAdmin(role)` (`403 FORBIDDEN`).
+- **Delete (`DeleteChannelService`):** `accessGuard.requireTeamWriter(userId, teamId)` (`403`); verifies channel exists & belongs to `teamId` (`404 NOT_FOUND`), `channel.status != "DELETED"` (`409 CONFLICT`), and caller is `channel.createBy == userId` or `TeamRole.isTeamAdmin(role)` (`403 FORBIDDEN`).
 
 ---
 
@@ -99,4 +100,4 @@ Base path: `/api/v1/teams/{teamId}/channels`
 
 ## 7. Known Caveats & Invariants
 
-- Individual `MESSAGE_DATA` keys belonging to a deleted channel are not scanned/deleted; they expire via their 7-day TTL, while `MessagePolicy` immediately rejects reads/writes against a `DELETED` channel.
+- Individual `MESSAGE_DATA` keys belonging to a deleted channel are not scanned/deleted; they expire via their 7-day TTL, while `AccessGuard.requireChannelAccess` immediately rejects reads/writes against a `DELETED` channel with `404 NOT_FOUND`.

@@ -171,10 +171,9 @@ public class MinioWebhookService {
 
             case TYPE_MESSAGE_FILE -> {
                 long channelId = ticket.path("channelId").asLong();
-                long membershipId = ticket.path("membershipId").asLong();
                 Long replyToId = readNullableLong(ticket, "replyToId");
                 String contentJson = buildFileContentJson(objectKey, fileSize, ticket);
-                createMessageService.createMessage(userId, contentJson, replyToId, channelId, membershipId);
+                createMessageService.createMessage(userId, contentJson, replyToId, channelId);
             }
 
             case TYPE_DM_FILE -> {
@@ -186,10 +185,9 @@ public class MinioWebhookService {
 
             case TYPE_COMMENT_FILE -> {
                 long postId = ticket.path("postId").asLong();
-                long membershipId = ticket.path("membershipId").asLong();
                 Long replyToId = readNullableLong(ticket, "replyToId");
                 String contentJson = buildFileContentJson(objectKey, fileSize, ticket);
-                createCommentService.createComment(userId, membershipId, postId, contentJson, replyToId);
+                createCommentService.createComment(userId, postId, contentJson, replyToId);
             }
 
             default -> throw new IllegalStateException("Unsupported ticket type: " + type);

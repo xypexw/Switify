@@ -4,36 +4,41 @@ import com.github.peacockxt.infrastructure.cache.CommentRedisDao;
 import com.github.peacockxt.infrastructure.cache.models.CacheComment;
 import com.github.peacockxt.models.Comment;
 import com.github.peacockxt.repository.implementation.CommentRepository;
-import lombok.AllArgsConstructor;
-import org.springframework.stereotype.Component;
+import lombok.RequiredArgsConstructor;
+import org.springframework.stereotype.Service;
 
-@Component
-@AllArgsConstructor
+import java.util.Optional;
+
+@Service
+@RequiredArgsConstructor
 public class CommentProvider {
 
     private final CommentRepository commentRepository;
     private final CommentRedisDao commentRedisDao;
 
-    public CacheComment getComment(Long commentId) {
-        if (commentId == null) return null;
+    public Optional<CacheComment> findById(Long commentId) {
+        if (commentId == null) {
+            return Optional.empty();
+        }
         CacheComment cached = commentRedisDao.getCommentData(commentId);
         if (cached != null) {
-            return cached;
+            return Optional.of(cached);
         }
-        Comment comment = getCommentInDatabase(commentId);
+
+        Comment comment = commentRepository.getCommentByCommentId(commentId);
+        if (comment == null) {
+            return Optional.empty();
+        }
+
+        CacheComment cacheComment = toCacheComment(comment);
+        commentRedisDao.saveCommentData(cacheComment);
+        return Optional.of(cacheComment);
+    }
+
+    public static CacheComment toCacheComment(Comment comment) {
         if (comment == null) {
             return null;
         }
-        CacheComment cacheComment = toCacheComment(comment);
-        commentRedisDao.saveCommentData(cacheComment);
-        return cacheComment;
-    }
-
-    private Comment getCommentInDatabase(Long commentId) {
-        return commentRepository.getCommentByCommentId(commentId);
-    }
-
-    private CacheComment toCacheComment(Comment comment) {
         return CacheComment.builder()
                 .commentId(comment.getCommentId())
                 .content(comment.getContent())

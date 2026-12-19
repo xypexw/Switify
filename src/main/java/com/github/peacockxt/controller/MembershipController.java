@@ -8,6 +8,7 @@ import com.github.peacockxt.service.membership.CreateMembershipService;
 import com.github.peacockxt.service.membership.DeleteMembershipService;
 import com.github.peacockxt.service.membership.ReadMembershipService;
 import com.github.peacockxt.service.membership.UpdateMembershipService;
+import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
@@ -17,7 +18,6 @@ import org.springframework.web.bind.annotation.*;
 import java.util.List;
 
 @RestController
-// Set base path to /api/v1 to allow flexible routing for both Team and User endpoints
 @RequestMapping("/api/v1")
 @RequiredArgsConstructor
 @Slf4j
@@ -30,32 +30,36 @@ public class MembershipController {
 
     // 1. READ APIs (GET)
 
-    // 1.1 Retrieve all memberships within a specific team
-    // Endpoint: GET /api/v1/teams/{teamId}/memberships
+    // 1.1 Retrieve all ACTIVE memberships within a specific team (requires active team membership)
     @GetMapping("/teams/{teamId}/memberships")
     public ResponseEntity<List<MembershipResponse>> getTeamMemberships(
-            @PathVariable Long teamId
+            @PathVariable Long teamId,
+            @RequestHeader("X-User-Id") Long requesterId
     ) {
-        long startTime = System.currentTimeMillis();
-        List<MembershipResponse> responses = readMembershipService.getTeamMemberships(teamId);
-        log.debug("Fetched team memberships in {} ms", (System.currentTimeMillis() - startTime));
+        List<MembershipResponse> responses = readMembershipService.getTeamMemberships(requesterId, teamId);
         return ResponseEntity.ok(responses);
     }
 
-    // 1.2 Retrieve all memberships associated with the authenticated user
-    // Endpoint: GET /api/v1/users/me/memberships
+    // 1.2 Retrieve all PENDING join requests for a team (ADMIN / OWNER only)
+    @GetMapping("/teams/{teamId}/memberships/pending")
+    public ResponseEntity<List<MembershipResponse>> getPendingTeamMemberships(
+            @PathVariable Long teamId,
+            @RequestHeader("X-User-Id") Long requesterId
+    ) {
+        List<MembershipResponse> responses = readMembershipService.getPendingTeamMemberships(requesterId, teamId);
+        return ResponseEntity.ok(responses);
+    }
+
+    // 1.3 Retrieve all ACTIVE memberships associated with the authenticated user
     @GetMapping("/users/me/memberships")
     public ResponseEntity<List<MembershipResponse>> getMyMemberships(
             @RequestHeader("X-User-Id") Long userId
     ) {
-        long startTime = System.currentTimeMillis();
         List<MembershipResponse> responses = readMembershipService.getMemberMemberships(userId);
-        log.debug("Fetched user memberships in {} ms", (System.currentTimeMillis() - startTime));
         return ResponseEntity.ok(responses);
     }
 
-    // 1.3 Retrieve the authenticated user's specific membership details within a given team
-    // Endpoint: GET /api/v1/teams/{teamId}/memberships/me
+    // 1.4 Retrieve the authenticated user's ACTIVE membership details within a given team
     @GetMapping("/teams/{teamId}/memberships/me")
     public ResponseEntity<MembershipResponse> getMyMembershipInTeam(
             @PathVariable Long teamId,
@@ -65,67 +69,77 @@ public class MembershipController {
         return ResponseEntity.ok(response);
     }
 
-    // ===================================================================================
     // 2. WRITE APIs (POST, PUT, DELETE)
-    // ===================================================================================
 
-    // 2.1 Add a new member to a team (Admin action)
-    // Endpoint: POST /api/v1/teams/{teamId}/memberships
+    // 2.1 Self-service join team (PUBLIC -> ACTIVE, PRIVATE -> PENDING; reactivates DELETED)
+    @Idempotent
+    @PostMapping("/teams/{teamId}/memberships/join")
+    public ResponseEntity<MembershipResponse> joinTeam(
+            @RequestHeader("X-Idempotency-Key") String idempotencyKey,
+            @PathVariable Long teamId,
+            @RequestHeader("X-User-Id") Long userId
+    ) {
+        MembershipResponse response = createMembershipService.joinTeam(userId, teamId);
+        return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    }
+
+    // 2.2 Add a new member to a team directly (ADMIN / OWNER only)
     @Idempotent
     @PostMapping("/teams/{teamId}/memberships")
-    public ResponseEntity<Void> addMemberToTeam(
+    public ResponseEntity<MembershipResponse> addMemberToTeam(
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
             @PathVariable Long teamId,
             @RequestHeader("X-User-Id") Long adminUserId,
-            @RequestBody CreateMembershipRequest request
+            @Valid @RequestBody CreateMembershipRequest request
     ) {
-        // Note: Currently createMembership does not accept requester ID, but consider passing
-        // adminUserId in the future to enforce role-based access control (RBAC).
-        createMembershipService.createMembership(
+        MembershipResponse response = createMembershipService.createMembership(
+                adminUserId,
                 request.targetUserId(),
                 teamId,
                 request.role()
         );
-        return ResponseEntity.status(HttpStatus.CREATED).build();
+        return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
 
-    // 2.2 Update a member's role (e.g., promote to Admin)
-    // Endpoint: PUT /api/v1/teams/{teamId}/memberships/{membershipId}
+    // 2.3 Approve a PENDING membership request -> ACTIVE (ADMIN / OWNER only)
+    @Idempotent
+    @PutMapping("/teams/{teamId}/memberships/{membershipId}/approve")
+    public ResponseEntity<MembershipResponse> approveMembership(
+            @RequestHeader("X-Idempotency-Key") String idempotencyKey,
+            @PathVariable Long teamId,
+            @PathVariable Long membershipId,
+            @RequestHeader("X-User-Id") Long approverId
+    ) {
+        MembershipResponse response = updateMembershipService.approveMembership(teamId, membershipId, approverId);
+        return ResponseEntity.ok(response);
+    }
+
+    // 2.4 Update an ACTIVE member's role (ADMIN / OWNER only)
     @Idempotent
     @PutMapping("/teams/{teamId}/memberships/{membershipId}")
     public ResponseEntity<Void> updateMembershipRole(
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
             @PathVariable Long teamId,
-            @PathVariable Long membershipId, // Target membership ID to update
-            @RequestHeader("X-Membership-Id") Long updaterMembershipId, // Requester's membership ID (Admin)
-            @RequestHeader("X-User-Id") Long updaterId, // Requester's user ID
-            @RequestBody UpdateMembershipRequest request
+            @PathVariable Long membershipId,
+            @RequestHeader(value = "X-Membership-Id", required = false) Long updaterMembershipId,
+            @RequestHeader("X-User-Id") Long updaterId,
+            @Valid @RequestBody UpdateMembershipRequest request
     ) {
-        updateMembershipService.updateMembership(
-                membershipId,
-                updaterMembershipId,
-                request.role(),
-                updaterId
-        );
+        updateMembershipService.updateMembership(teamId, membershipId, request.role(), updaterId);
         return ResponseEntity.ok().build();
     }
 
-    // 2.3 Remove a member from a team or leave the team
-    // Endpoint: DELETE /api/v1/teams/{teamId}/memberships/{membershipId}
+    // 2.5 Soft-delete a membership: kick/reject (ADMIN/OWNER) or leave/cancel own pending request
     @Idempotent
     @DeleteMapping("/teams/{teamId}/memberships/{membershipId}")
     public ResponseEntity<Void> deleteMembership(
             @RequestHeader("X-Idempotency-Key") String idempotencyKey,
             @PathVariable Long teamId,
-            @PathVariable Long membershipId, // Target membership ID to delete
-            @RequestHeader("X-Membership-Id") Long updaterMembershipId, // Requester's membership ID
-            @RequestHeader("X-User-Id") Long updaterId // Requester's user ID
+            @PathVariable Long membershipId,
+            @RequestHeader(value = "X-Membership-Id", required = false) Long updaterMembershipId,
+            @RequestHeader("X-User-Id") Long updaterId
     ) {
-        deleteMembershipService.deleteMembership(
-                membershipId,
-                updaterMembershipId,
-                updaterId
-        );
+        deleteMembershipService.deleteMembership(teamId, membershipId, updaterId);
         return ResponseEntity.ok().build();
     }
 }

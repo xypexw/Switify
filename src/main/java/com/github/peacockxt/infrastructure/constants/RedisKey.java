@@ -14,7 +14,7 @@ public enum RedisKey {
     TEAM_INFO("peacockxt:team:%s:info", DataType.VALUE, Duration.ofDays(3)),
     MBS_IN_TEAMS("peacockxt:teams:%s:mbs", DataType.SET, Duration.ofDays(7)),
     USER_MBS("peacockxt:user:%s:mbs", DataType.SET, Duration.ofDays(7)),
-    MBS_INFO("peacockxt:mbs:%s:info", DataType.VALUE, Duration.ofDays(30)),
+    USER_TEAM_MBS("peacockxt:mbs:u:%s:t:%s", DataType.VALUE, Duration.ofDays(7)),
 
     // CHANNEL
     TEAM_CHANNELS("peacockxt:team:%s:channels", DataType.ZSET, Duration.ofDays(7)),

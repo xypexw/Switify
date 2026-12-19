@@ -16,5 +16,6 @@ public class CacheMembership {
     private Long userId;
     private Long teamId;
     private String role;
+    private String status;
     private LocalDateTime joinedAt;
 }

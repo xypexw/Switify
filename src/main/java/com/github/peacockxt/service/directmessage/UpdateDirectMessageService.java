@@ -2,15 +2,16 @@ package com.github.peacockxt.service.directmessage;
 
 import com.github.peacockxt.dto.event.InternalEvent;
 import com.github.peacockxt.dto.event.PrivateMessagePayload;
+import com.github.peacockxt.exception.AppException;
 import com.github.peacockxt.infrastructure.cache.DirectMessageRedisDao;
-import com.github.peacockxt.infrastructure.cache.models.CachePrivateSession;
+import com.github.peacockxt.infrastructure.constants.RealtimeEvent;
 import com.github.peacockxt.infrastructure.constants.WebsocketDestination;
 import com.github.peacockxt.infrastructure.messagequeue.LocalEventDispatcher;
 import com.github.peacockxt.models.DirectMessage;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.models.constant.EntityStatus;
 import com.github.peacockxt.repository.implementation.DirectMessageRepository;
-import com.github.peacockxt.service.provider.PrivateSessionProvider;
-import lombok.AllArgsConstructor;
+import com.github.peacockxt.security.guard.AccessGuard;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -19,58 +20,31 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.time.LocalDateTime;
 
 @Service
-@AllArgsConstructor
+@RequiredArgsConstructor
 public class UpdateDirectMessageService {
 
     private final DirectMessageRepository directMessageRepository;
     private final DirectMessageRedisDao directMessageRedisDao;
-    private final PrivateSessionProvider privateSessionProvider;
-
+    private final AccessGuard accessGuard;
     private final LocalEventDispatcher localEventDispatcher;
-
-    private final String EDITED_STATUS = "EDITED";
-    private final String DELETED_STATUS = "DELETED";
-    private final String event_name = "UPDATE_PRIVATE_MESSAGE";
 
     @Transactional
     public void updatedDirectMessage(Long directMessageId, Long privateSessionId,
                                      Long currentUserId, String content) {
-        // Reject null or blank content on edit
-        if (content == null || content.isBlank()) {
-            throw new BusinessLogicException("Message content must not be blank");
-        }
-
-        CachePrivateSession privateSession = privateSessionProvider.getPrivateSession(privateSessionId);
-        if (privateSession == null) {
-            throw new BusinessLogicException("session not found");
-        }
-
-        boolean isParticipant = currentUserId.equals(privateSession.getConnectorId())
-                || currentUserId.equals(privateSession.getReceiverId());
-        if (!isParticipant) {
-            throw new BusinessLogicException("user do not belong to this session");
-        }
+        accessGuard.requireSessionParticipant(currentUserId, privateSessionId);
 
         DirectMessage message = directMessageRepository.getDirectMessageByMessageId(directMessageId);
-        if (message == null) {
-            throw new BusinessLogicException("message not found");
+        if (message == null || !privateSessionId.equals(message.getSessionId())) {
+            throw AppException.notFound("Message not found in this session");
         }
-
-        // Cross-session IDOR guard: ensure the message belongs to the URL path sessionId
-        if (!privateSessionId.equals(message.getSessionId())) {
-            throw new BusinessLogicException("Message does not belong to this session");
-        }
-
-        // Ownership guard: only the original sender can edit their direct message
         if (!currentUserId.equals(message.getSenderId())) {
-            throw new BusinessLogicException("Only the sender can edit this message");
+            throw AppException.forbidden("Only the sender can edit this message");
+        }
+        if (EntityStatus.DELETED.matches(message.getStatus())) {
+            throw AppException.conflict("Cannot edit a deleted message");
         }
 
-        // Prevent tombstone resurrection on soft-deleted messages
-        if (DELETED_STATUS.equals(message.getStatus())) {
-            throw new BusinessLogicException("Cannot edit a deleted message");
-        }
-        message.setStatus(EDITED_STATUS);
+        message.setStatus(EntityStatus.EDITED.getValue());
         message.setContent(content);
         message.setUpdatedAt(LocalDateTime.now());
 
@@ -93,7 +67,7 @@ public class UpdateDirectMessageService {
                 .updatedAt(message.getUpdatedAt())
                 .build();
         return InternalEvent.<PrivateMessagePayload>builder()
-                .eventType(event_name)
+                .eventType(RealtimeEvent.UPDATE_PRIVATE_MESSAGE.getEventName())
                 .payload(payload)
                 .destination(WebsocketDestination.PRIVATE_SESSION.getDestination(privateSessionId))
                 .build();

@@ -25,31 +25,12 @@ public class EmojiRedisDao {
         return baseTtl.plusSeconds(ThreadLocalRandom.current().nextLong(1800));
     }
 
-    public void saveEmoji(Long teamId, CacheCustomEmoji emoji) {
-        if (teamId == null || emoji == null || emoji.getEmojiName() == null) return;
-        redisGuard.safeWrite(() -> {
-            String key = RedisKey.TEAM_EMOJIS.build(teamId);
-            if (Boolean.TRUE.equals(customEmojiRedisTemplate.hasKey(key))) {
-                customEmojiRedisTemplate.<String, CacheCustomEmoji>opsForHash().put(key, emoji.getEmojiName(), emoji);
-                customEmojiRedisTemplate.expire(key, addJitter(RedisKey.TEAM_EMOJIS.getTtl()));
-            }
-        }, "saveEmoji [" + emoji.getEmojiName() + "] for Team: " + teamId);
-    }
-
-    public CacheCustomEmoji getEmoji(Long teamId, String emojiName) {
-        if (teamId == null || emojiName == null) return null;
-        return redisGuard.safeRead(() -> {
-            String key = RedisKey.TEAM_EMOJIS.build(teamId);
-            return customEmojiRedisTemplate.<String, CacheCustomEmoji>opsForHash().get(key, emojiName);
-        }, null, "getEmoji [" + emojiName + "] for Team: " + teamId);
-    }
 
     public Map<String, CacheCustomEmoji> getAllEmojis(Long teamId) {
         if (teamId == null) return Collections.emptyMap();
         return redisGuard.safeRead(() -> {
             String key = RedisKey.TEAM_EMOJIS.build(teamId);
-            Map<String, CacheCustomEmoji> entries = customEmojiRedisTemplate.<String, CacheCustomEmoji>opsForHash().entries(key);
-            return entries == null ? Collections.emptyMap() : entries;
+            return customEmojiRedisTemplate.<String, CacheCustomEmoji>opsForHash().entries(key);
         }, Collections.emptyMap(), "getAllEmojis for Team: " + teamId);
     }
 

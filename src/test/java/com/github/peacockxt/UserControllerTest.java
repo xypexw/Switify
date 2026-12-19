@@ -66,7 +66,7 @@ class UserControllerTest extends AbstractIntegrationTest {
      * Verifies single-user lookup rejects unknown or soft-deleted targets with HTTP 400 and never caches deleted users.
      */
     @Test
-    void getUserById_unknownOrDeletedTarget_returns400WithoutCachePollution() throws Exception {
+    void getUserById_unknownOrDeletedTarget_returns404WithoutCachePollution() throws Exception {
         long deletedUserId = 7650000000999L;
         jdbcTemplate.update(
                 "INSERT INTO `user` (user_id, user_name, first_name, last_name, email, password, system_role, status, create_at) " +
@@ -76,14 +76,14 @@ class UserControllerTest extends AbstractIntegrationTest {
 
         mockMvc.perform(get("/api/v1/users/{userId}", SeedData.NON_EXISTENT_USER_ID)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
                 .andExpect(jsonPath("$.message").value("User does not exist"));
 
         mockMvc.perform(get("/api/v1/users/{userId}", deletedUserId)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"))
                 .andExpect(jsonPath("$.message").value("User does not exist"));
 
         assertThat(stringRedisTemplate.hasKey(RedisKey.USER_PROFILE.build(deletedUserId))).isFalse();
@@ -180,18 +180,18 @@ class UserControllerTest extends AbstractIntegrationTest {
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .param("userIds", tooManyIds))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"))
                 .andExpect(jsonPath("$.message").value("Maximum 100 userIds per request"));
 
         mockMvc.perform(get("/api/v1/users")
                         .param("userIds", String.valueOf(SeedData.USER_SARAH_LEADER_T1)))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("UNAUTHORIZED"))
                 .andExpect(jsonPath("$.message").value("User authentication is required"));
 
         mockMvc.perform(get("/api/v1/users/{userId}", SeedData.USER_SARAH_LEADER_T1))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").value("UNAUTHORIZED"))
                 .andExpect(jsonPath("$.message").value("User authentication is required"));
     }
 }

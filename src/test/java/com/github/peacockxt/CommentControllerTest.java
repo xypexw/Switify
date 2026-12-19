@@ -89,18 +89,20 @@ class CommentControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> Both return HTTP {@code 400 Bad Request}.</p>
      */
     @Test
-    void getComments_deletedPostOrWrongTeam_returns400() throws Exception {
+    void getComments_deletedPostOrWrongTeam_returns404() throws Exception {
         mockMvc.perform(get("/api/v1/posts/{postId}/comments", SeedData.POST_T1_DELETED)
                         .header("X-Team-Id", SeedData.TEAM_PHOENIX_DEV)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM1_ADMIN))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"));
 
         mockMvc.perform(get("/api/v1/posts/{postId}/comments", SeedData.POST_T1_MAIN)
                         .header("X-Team-Id", SeedData.TEAM_PHOENIX_SALES)
                         .header("X-User-Id", SeedData.USER_MARCUS_ADMIN)
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM2_ADMIN))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"));
     }
 
     /**
@@ -156,7 +158,7 @@ class CommentControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> All 3 requests return HTTP {@code 400 Bad Request}.</p>
      */
     @Test
-    void createComment_readerOrForeignMemberOrDeletedPost_returns400() throws Exception {
+    void createComment_readerOrForeignMemberOrDeletedPost_returnsSemanticErrors() throws Exception {
         String body = "{\"content\":\"hello\",\"replyToId\":null}";
 
         mockMvc.perform(post("/api/v1/posts/{postId}/comments", SeedData.POST_T1_MAIN)
@@ -165,7 +167,8 @@ class CommentControllerTest extends AbstractIntegrationTest {
                         .header("X-Membership-Id", SeedData.MBS_MAYA_TEAM1_READER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
         mockMvc.perform(post("/api/v1/posts/{postId}/comments", SeedData.POST_T1_MAIN)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -173,7 +176,8 @@ class CommentControllerTest extends AbstractIntegrationTest {
                         .header("X-Membership-Id", SeedData.MBS_MICHAEL_TEAM2_LEADER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
         mockMvc.perform(post("/api/v1/posts/{postId}/comments", SeedData.POST_T1_DELETED)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -181,21 +185,12 @@ class CommentControllerTest extends AbstractIntegrationTest {
                         .header("X-Membership-Id", SeedData.MBS_SARAH_TEAM1_LEADER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(body))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"));
     }
 
-    /**
-     * Verifies cross-team / cross-post {@code replyToId} IDOR is blocked with HTTP 400
-     * and foreign team comment content is never persisted or leaked.
-     *
-     * <p><b>Request / Input:</b>
-     * 1) Michael (Team 2) posts a secret comment on Team 2 post {@code 7650004000006};
-     * 2) Sarah (Team 1 only) attempts {@code POST /api/v1/posts/7650004000001/comments} with {@code replyToId = secretCommentId}.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"};
-     * no comment referencing {@code secretCommentId} is persisted on Post 1.</p>
-     */
     @Test
-    void createComment_crossTeamReplyToId_returns400AndDoesNotLeakForeignContent() throws Exception {
+    void createComment_crossTeamReplyToId_returns404AndDoesNotLeakForeignContent() throws Exception {
         String secretText = "{\"type\":\"text\",\"contentPayload\":\"TOP_SECRET_SALES_DEAL_5M\"}";
         mockMvc.perform(post("/api/v1/posts/{postId}/comments", SeedData.POST_T2_SALES)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -219,8 +214,8 @@ class CommentControllerTest extends AbstractIntegrationTest {
                                 "content", "Probe reply",
                                 "replyToId", secretCommentId
                         ))))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"));
 
         Integer leakedCount = jdbcTemplate.queryForObject(
                 "SELECT COUNT(*) FROM `comment` WHERE post_id = ? AND reply_to_id = ?",
@@ -269,7 +264,7 @@ class CommentControllerTest extends AbstractIntegrationTest {
      * <p><b>Expected Output:</b> Both return HTTP {@code 400 Bad Request}.</p>
      */
     @Test
-    void updateComment_nonCreatorOrDeletedComment_returns400() throws Exception {
+    void updateComment_nonCreatorOrDeletedComment_returns403And409() throws Exception {
         mockMvc.perform(put("/api/v1/posts/{postId}/comments/{commentId}",
                         SeedData.POST_T1_MAIN, SeedData.COMMENT_P1_BY_JAMES)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -277,7 +272,8 @@ class CommentControllerTest extends AbstractIntegrationTest {
                         .header("X-Membership-Id", SeedData.MBS_SARAH_TEAM1_LEADER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"content\":\"not mine\"}"))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("FORBIDDEN"));
 
         mockMvc.perform(put("/api/v1/posts/{postId}/comments/{commentId}",
                         SeedData.POST_T1_MAIN, SeedData.COMMENT_P1_DELETED)
@@ -286,20 +282,12 @@ class CommentControllerTest extends AbstractIntegrationTest {
                         .header("X-Membership-Id", SeedData.MBS_MARCUS_TEAM1_ADMIN)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"content\":\"revive\"}"))
-                .andExpect(status().isBadRequest());
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").value("CONFLICT"));
     }
 
-    /**
-     * Verifies updating a comment with a mismatched {@code {postId}} in the URL path
-     * is rejected with HTTP 400 without mutating the comment in DB.
-     *
-     * <p><b>Request / Input:</b> {@code PUT /api/v1/posts/7650004000002/comments/7650005000001}
-     * (comment belongs to Post 1, path specifies Post 2) by James with {@code {"content":"Cross-post edited"}}.</p>
-     * <p><b>Expected Output:</b> HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"};
-     * the comment's {@code content} in DB remains unchanged.</p>
-     */
     @Test
-    void updateComment_wrongPostIdInPath_returns400AndLeavesCommentUnchanged() throws Exception {
+    void updateComment_wrongPostIdInPath_returns404AndLeavesCommentUnchanged() throws Exception {
         String originalContent = jdbcTemplate.queryForObject(
                 "SELECT content FROM `comment` WHERE comment_id = ?",
                 String.class, SeedData.COMMENT_P1_BY_JAMES);
@@ -311,8 +299,8 @@ class CommentControllerTest extends AbstractIntegrationTest {
                         .header("X-Membership-Id", SeedData.MBS_JAMES_TEAM1_MEMBER)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"content\":\"Cross-post edited\"}"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"));
 
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT content FROM `comment` WHERE comment_id = ?",
@@ -370,22 +358,22 @@ class CommentControllerTest extends AbstractIntegrationTest {
      * the target comment's {@code status} in DB remains active (not {@code DELETED}).</p>
      */
     @Test
-    void deleteComment_nonExistentOrWrongPostIdPathVariable_returns400AndLeavesCommentActive() throws Exception {
+    void deleteComment_nonExistentOrWrongPostIdPathVariable_returns404AndLeavesCommentActive() throws Exception {
         mockMvc.perform(delete("/api/v1/posts/{postId}/comments/{commentId}",
                         SeedData.NON_EXISTENT_POST_ID, SeedData.COMMENT_P1_BY_JAMES)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_JAMES_MEMBER_T1)
                         .header("X-Membership-Id", SeedData.MBS_JAMES_TEAM1_MEMBER))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"));
 
         mockMvc.perform(delete("/api/v1/posts/{postId}/comments/{commentId}",
                         SeedData.POST_T1_BY_JAMES, SeedData.COMMENT_P1_BY_JAMES)
                         .header("X-Idempotency-Key", newIdempotencyKey())
                         .header("X-User-Id", SeedData.USER_JAMES_MEMBER_T1)
                         .header("X-Membership-Id", SeedData.MBS_JAMES_TEAM1_MEMBER))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.error").value("NOT_FOUND"));
 
         assertThat(jdbcTemplate.queryForObject(
                 "SELECT status FROM `comment` WHERE comment_id = ?",
@@ -393,15 +381,6 @@ class CommentControllerTest extends AbstractIntegrationTest {
                 .isNotEqualTo("DELETED");
     }
 
-    /**
-     * Verifies null or blank {@code content} on comment creation is rejected with HTTP 400
-     * instead of hitting MySQL {@code NOT NULL} constraint (HTTP 500).
-     *
-     * <p><b>Request / Input:</b>
-     * 1) {@code POST /api/v1/posts/7650004000001/comments} with {@code {"content":null,"replyToId":null}};
-     * 2) {@code POST /api/v1/posts/7650004000001/comments} with {@code {"content":"   ","replyToId":null}}.</p>
-     * <p><b>Expected Output:</b> Both requests return HTTP {@code 400 Bad Request} with {@code error = "BUSINESS_RULE_VIOLATION"}.</p>
-     */
     @Test
     void createComment_nullOrBlankContent_returns400() throws Exception {
         mockMvc.perform(post("/api/v1/posts/{postId}/comments", SeedData.POST_T1_MAIN)
@@ -411,7 +390,7 @@ class CommentControllerTest extends AbstractIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"content\":null,\"replyToId\":null}"))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
 
         mockMvc.perform(post("/api/v1/posts/{postId}/comments", SeedData.POST_T1_MAIN)
                         .header("X-Idempotency-Key", newIdempotencyKey())
@@ -420,6 +399,6 @@ class CommentControllerTest extends AbstractIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"content\":\"   \",\"replyToId\":null}"))
                 .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("BUSINESS_RULE_VIOLATION"));
+                .andExpect(jsonPath("$.error").value("VALIDATION_ERROR"));
     }
 }

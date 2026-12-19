@@ -1,7 +1,7 @@
 package com.github.peacockxt.infrastructure.storage;
 
 import com.github.peacockxt.dto.response.UploadPolicyResponse;
-import com.github.peacockxt.models.customexception.BusinessLogicException;
+import com.github.peacockxt.exception.AppException;
 import io.minio.GetPresignedObjectUrlArgs;
 import io.minio.MinioClient;
 import io.minio.PostPolicy;
@@ -113,7 +113,7 @@ public class PrivateStorageUploader {
 
     private String validateAndNormalizeContentType(String contentType) {
         if (contentType == null || contentType.isBlank()) {
-            throw new BusinessLogicException("contentType is required");
+            throw AppException.badRequest("contentType is required");
         }
         String normalized = contentType.trim().toLowerCase(Locale.ROOT);
         // Strip parameters starting at index >= 0 so leading-semicolon values like ";text/html" collapse to "" and fail validation
@@ -126,7 +126,7 @@ public class PrivateStorageUploader {
         if (!MIME_TYPE_PATTERN.matcher(normalized).matches()
                 || BLOCKED_CONTENT_TYPES.contains(normalized)
                 || normalized.endsWith("+xml")) {
-            throw new BusinessLogicException("Content-Type is invalid or blocked for security reasons: " + contentType);
+            throw AppException.badRequest("Content-Type is invalid or blocked for security reasons: " + contentType);
         }
         return normalized;
     }
